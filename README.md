@@ -35,8 +35,10 @@ instead of trusting that a command worked.
 2. **ps4debug ELF load.** Load a plain x86-64 ELF into the *running* game with ps4debug's
    `CMD_PROC_ELF`. Only use this for payloads built for it.
 
-**Not supported:** GSC script injection. It needs game-version-specific engine offsets for the
-PS4 port, and I could not verify any. This tool will not ship invented addresses. See §8.
+3. **GSC script injection** (see §5b). ps4debug finds the target script asset in the running
+   game's memory, then swaps its compiled buffer for yours. No addresses are hard-coded: the asset,
+   its layout and the game's byte order are all worked out from live memory and checked before
+   anything is written.
 
 ## 2. Architecture
 
@@ -126,6 +128,55 @@ Command-line helpers (no GUI needed):
 6. To remove a plugin, click **Unload / disable** and restart the game. ELF injections cannot be unloaded
    live; close the game instead.
 
+## 5b. GSC injector
+
+![GSC tab](docs/gsc_screenshot.png)
+
+**Requirements:** GoldHEN, plus ps4debug loaded through the app. The "payload" that does the work
+on the console is ps4debug, sent over GoldHEN's BinLoader. For source files you also need the
+[gsc-tool](https://github.com/xensik/gsc-tool) compiler on your PATH. Build it from source on Linux
+(`premake5 gmake && make`) and set `[gsc] compiler` in the config if it isn't on PATH.
+
+1. Load ps4debug and start BO2. Go to the **main menu or a pre-game lobby** (a multiplayer fastfile
+   must be loaded so the script asset is in memory).
+2. Open the **GSC injector** tab and browse to:
+   * a **source** `.gsc`. It is compiled with `gsc-tool -m comp -g t6 -s pc <file>` (configurable),
+     and the result is saved next to it as `.gscbin`; or
+   * an already **compiled** T6 script (magic `80 47 53 43 0D 0A 00 06`). The header is parsed and
+     checked (offsets, code segment, exports).
+3. **Replace asset** defaults to `maps/mp/gametypes/_clientids.gsc`, the conventional BO2 MP target.
+   Your script replaces it, so it must define the functions the game calls on it: `init()`.
+4. Tick the offline box and click **Inject GSC**. Then start a private match or custom game. The
+   script runs when the match loads it.
+5. **Restore original** puts the game's original pointer back (verified by reading it back).
+   **Dump current…** saves the buffer the asset currently points to. Use it to back up the game's
+   own script, or to inspect it with `gsc-tool -m decomp`.
+
+What happens on Inject, and what is verified:
+
+| Step | Check |
+|---|---|
+| Read the readable memory regions of the game PID in 1 MiB chunks and find `"<asset name>\0"` | — |
+| Find 8-byte-aligned pointers to that string | — |
+| Accept a candidate only if, within 64 bytes, there is **exactly one** pointer to memory starting with the T6 magic **and** a 32-bit length for which that buffer's header is fully valid | Rejects string tables and other decoys. Gives the struct layout from live data (e.g. `name+0 len+8 buf+16`). |
+| Parse the game's own script header in both byte orders | Learns the port's byte order. Your script must match, so a PS3 (big-endian) script is refused. |
+| `CMD_PROC_ALLOC`, write the script, **read back and compare SHA-256** | |
+| Rewrite length + pointer in **one** write, re-read the struct and re-validate it | Rolls back automatically if validation fails |
+| Save a restore record (`~/.local/state/bo2-injector/gsc_restore.json`) | Restore checks the game PID, so records from an earlier game session are discarded, not applied |
+
+Notes:
+* **The memory search takes time.** It runs over the network at whatever speed ps4debug manages
+  (often a few MB/s to tens of MB/s on a LAN), and it may read hundreds of MB. Progress is shown and
+  **Cancel** works. Limit it with `max_scan_mb` / `max_region_mb`. If you get the asset header address
+  from a verified source, put it in `[gsc] asset_address` to skip the search. It is still validated
+  before use.
+* ps4debug's own `CMD_PROC_SCAN` is **not used**. Upstream, it re-reads the first page of each region
+  and its exact-compare loop skips the last byte. The search is done client-side with `CMD_PROC_READ`.
+* If automatic layout detection fails on the real console, set `name_offset` / `buffer_offset` /
+  `len_offset` in `[gsc]`.
+* The allocation is not freed on restore, because the script VM may still reference code it already
+  linked. Freeing it could crash the game. It is a few KB and disappears when the game closes.
+
 ### Payload manifest (optional, recommended)
 Put a `<file>.manifest.json` next to the payload:
 ```json
@@ -178,10 +229,13 @@ verified workflow in `injector.py`.
 * **No remote game close/launch.** Neither GoldHEN nor ps4debug documents one. Restart the game from the
   PS4 UI. The only remote control is a full console *reboot* (via ps4debug), after which you must
   re-jailbreak.
-* **No GSC injection.** It needs verified engine offsets for the PS4 port (script asset pointers and
-  per-version addresses), and none have been published or verified. Supporting it later means adding a
-  game profile with offsets taken from a verified source and a workflow that writes the script with
-  `CMD_PROC_WRITE` and verifies it with `CMD_PROC_READ`.
+* **GSC injection is unverified on the real PS4 port.** It assumes the port keeps T6's
+  ScriptParseTree design: a name pointer, a length and a buffer pointer in one struct, with the buffer
+  being a T6 gscobj. Every one of those assumptions is checked against live memory and nothing is
+  written if they don't hold, but I could not confirm them on hardware. Also unconfirmed: whether
+  gsc-tool's `-s pc` output is accepted by the port's script VM. The byte-order check is a necessary
+  condition, not a guarantee. A broken script can crash the game when the match loads.
+* **Injected GSC takes effect when the script is next loaded** (match or map load), not instantly.
 * **ELF injection** depends on ps4debug's in-process loader. Code loaded this way cannot be unloaded live.
 * **Raw `.bin` payloads** have no header, so their architecture can't be verified. They're only accepted
   for BinLoader (ps4debug), never as game menus.
@@ -194,7 +248,7 @@ verified workflow in `injector.py`.
 
 ```bash
 ./install.sh --dev
-.venv/bin/python -m pytest -q          # 19 tests against the simulated console
+.venv/bin/python -m pytest -q          # 31 tests against the simulated console
 .venv/bin/python tests/sim_console.py --dbg   # run a fake PS4 on localhost for UI work
 ```
 
@@ -206,6 +260,9 @@ ps4-bo2-injector/
 │   ├── compat.py          payload compatibility checker + manifests
 │   ├── game.py            Title ID / version / process detection
 │   ├── injector.py        verified workflows (probe, ps4debug, plugin, ELF, reboot)
+│   ├── gsc_inject.py      GSC asset search, validation, inject/restore/dump
+│   ├── gsc_compiler.py    gsc-tool wrapper for .gsc source
+│   ├── formats/gsc.py     T6 gscobj header parser/validator
 │   ├── history.py         JSONL injection history
 │   ├── logsetup.py        rotating log + GUI log bridge
 │   ├── formats/binfmt.py  PS4 ELF/SELF, PS3 SELF/ELF, T6 GSC identification

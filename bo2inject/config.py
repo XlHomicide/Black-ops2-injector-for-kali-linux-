@@ -43,6 +43,21 @@ class PS4DebugCfg:
 
 
 @dataclass
+class GscCfg:
+    target_script: str = "maps/mp/gametypes/_clientids.gsc"
+    compiler: str = "gsc-tool"
+    compiler_args: list[str] = field(default_factory=lambda: ["-m", "comp", "-g", "t6", "-s", "pc", "{input}"])
+    name_offset: int = 0
+    buffer_offset: int = -1
+    len_offset: int = -1
+    asset_address: int = 0
+    scan_exec: bool = False
+    max_region_mb: float = 1024.0
+    max_scan_mb: float = 4096.0
+    chunk_kb: int = 1024
+
+
+@dataclass
 class GameProfile:
     key: str
     name: str
@@ -64,6 +79,7 @@ class Config:
     console: ConsoleCfg = field(default_factory=ConsoleCfg)
     goldhen: GoldHENCfg = field(default_factory=GoldHENCfg)
     ps4debug: PS4DebugCfg = field(default_factory=PS4DebugCfg)
+    gsc: GscCfg = field(default_factory=GscCfg)
     games: dict[str, GameProfile] = field(default_factory=dict)
     known_issues: list[KnownIssue] = field(default_factory=list)
     payload_dir: str = "~/bo2-payloads"
@@ -107,6 +123,7 @@ def load(path: Path | None = None) -> Config:
     _fill(cfg.console, data.get("console"))
     _fill(cfg.goldhen, data.get("goldhen"))
     _fill(cfg.ps4debug, data.get("ps4debug"))
+    _fill(cfg.gsc, data.get("gsc"))
     cfg.payload_dir = data.get("paths", {}).get("payload_dir", cfg.payload_dir)
     for key, g in data.get("games", {}).items():
         cfg.games[key] = _fill(GameProfile(key=key, name=g.get("name", key)), g)
@@ -142,6 +159,7 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     lines += _table("console", cfg.console)
     lines += _table("goldhen", cfg.goldhen)
     lines += _table("ps4debug", cfg.ps4debug)
+    lines += _table("gsc", cfg.gsc)
     lines += ["[paths]", f"payload_dir = {_toml_val(cfg.payload_dir)}", ""]
     for key, g in cfg.games.items():
         lines += _table(f"games.{key}", g, skip=("key",))

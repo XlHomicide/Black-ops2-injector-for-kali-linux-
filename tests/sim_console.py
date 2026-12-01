@@ -33,6 +33,66 @@ TID = "CUSA57548"
 GAME_PID = 77
 
 
+def build_t6(body_len: int = 0x1F00, endian: str = "little", exports: int = 3, seed: int = 1) -> bytes:
+    """A structurally valid T6 gscobj (header per gsc-tool's assembler)."""
+    e = "<" if endian == "little" else ">"
+    cseg = 0x40
+    cs_size = body_len // 2
+    strfix = cseg + cs_size
+    exp = strfix + 0x40
+    imp = exp + exports * 0x10
+    end = 0x40 + body_len
+    hdr = b"\x80GSC\r\n\x00\x06" + struct.pack(e + "10I6H3B", 0, 0x40, 0x40, cseg, strfix, exp, imp,
+                                                   end, end, cs_size, 0, 2, exports, 4, 0, 0, 0, 0, 0)
+    hdr = hdr.ljust(0x40, b"\0")
+    body = bytes((i * 31 + seed) & 0xFF for i in range(body_len))
+    return hdr + body
+
+
+class SimMemory:
+    def __init__(self):
+        self.regions: list[list] = []  # [name, start, bytearray, prot]
+        self.next_alloc = 0x700000000
+
+    def add(self, name: str, start: int, size: int, prot: int) -> bytearray:
+        buf = bytearray(size)
+        self.regions.append([name, start, buf, prot])
+        return buf
+
+    def _find(self, addr: int, n: int):
+        for r in self.regions:
+            if r[1] <= addr and addr + n <= r[1] + len(r[2]):
+                return r
+        return None
+
+    def read(self, addr: int, n: int) -> bytes | None:
+        r = self._find(addr, n)
+        if r is None or not r[3] & 1:
+            return None
+        o = addr - r[1]
+        return bytes(r[2][o:o + n])
+
+    def write(self, addr: int, data: bytes) -> bool:
+        r = self._find(addr, len(data))
+        if r is None:
+            return False
+        o = addr - r[1]
+        r[2][o:o + len(data)] = data
+        return True
+
+    def alloc(self, n: int) -> int:
+        a = self.next_alloc
+        self.next_alloc += (n + 0xFFFFF) & ~0xFFFFF
+        self.add("anon_alloc", a, n, 7)
+        return a
+
+
+TARGET = "maps/mp/gametypes/_clientids.gsc"
+NAME_ADDR = 0x200123457
+ASSET_ADDR = 0x200300000
+ORIG_BUF = 0x300080000
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -46,6 +106,7 @@ class SimConsole:
         self.game_running = game_running
         self.version = version
         self.goldhen = goldhen
+        self.game_pid = GAME_PID
         self.loaded_modules: list[str] = []
         self.injected_regions: list[tuple[int, int, int]] = []
         self.notifications: list[str] = []
@@ -58,6 +119,7 @@ class SimConsole:
         self.ps4debug_port = _free_port()
         self.klog_port = _free_port()
         self._layout()
+        self._build_memory()
         self._start_ftp()
         self._start_binloader()
         if ps4debug_running:
@@ -80,6 +142,30 @@ class SimConsole:
         (r / "mnt/sandbox/pfsmnt").mkdir(parents=True)
         self.set_running(self.game_running)
 
+    def _build_memory(self, endian: str = "little") -> None:
+        m = self.mem = SimMemory()
+        m.add("eboot.bin", 0x400000, 0x10000, 5)
+        heap = m.add("heap", 0x200000000, 4 * 1024 * 1024, 3)
+        zone = m.add("zone", 0x300000000, 4 * 1024 * 1024, 3)
+        m.add("guard", 0x380000000, 0x10000, 0)  # unreadable
+        name = TARGET.encode() + b"\0"
+        o = NAME_ADDR - 0x200000000
+        heap[o:o + len(name)] = name
+        # decoy: an aligned pointer to the name with no script buffer near it
+        struct.pack_into("<Q", heap, 0x10000, NAME_ADDR)
+        # decoy 2: same name string elsewhere, pointer to it next to a bogus pointer
+        heap[0x20003:0x20003 + len(name)] = name
+        struct.pack_into("<QIIQ", heap, 0x30000, 0x200020003, 0x50, 0, 0x200000100)
+        self.orig_script = build_t6(endian=endian)
+        zo = ORIG_BUF - 0x300000000
+        zone[zo:zo + len(self.orig_script)] = self.orig_script
+        # the real ScriptParseTree-like header: name ptr, u32 len, pad, buffer ptr
+        struct.pack_into("<QIIQ", heap, ASSET_ADDR - 0x200000000, NAME_ADDR, len(self.orig_script), 0, ORIG_BUF)
+
+    def asset_state(self) -> tuple[int, int]:
+        raw = self.mem.read(ASSET_ADDR, 24)
+        return struct.unpack_from("<I", raw, 8)[0], struct.unpack_from("<Q", raw, 16)[0]
+
     def set_running(self, running: bool) -> None:
         self.game_running = running
         base = self.root / "mnt/sandbox/pfsmnt"
@@ -99,6 +185,8 @@ class SimConsole:
     def restart_game(self) -> None:
         """Emulate GoldHEN loading plugins listed for TID/[default] at game boot."""
         self.set_running(True)
+        self.game_pid += 1
+        self._build_memory()
         self.loaded_modules = []
         ini = self.root / "data/GoldHEN/plugins.ini"
         sect = None
@@ -179,6 +267,7 @@ class SimConsole:
     def _maps(self) -> list[tuple[str, int, int, int]]:
         m = [("eboot.bin", 0x400000, 0x2400000, 5), ("eboot.bin", 0x2400000, 0x2800000, 3),
              ("libkernel.sprx", 0x800000000, 0x800040000, 5)]
+        m += [(n, st, st + len(b), p) for n, st, b, p in self.mem.regions if n != "eboot.bin"]
         base = 0x900000000
         for i, mod in enumerate(self.loaded_modules):
             m.append((mod, base + i * 0x100000, base + i * 0x100000 + 0x20000, 5))
@@ -212,12 +301,12 @@ class SimConsole:
                     elif cmd == 0xBDAA0001:
                         procs = [("SceShellUI", 50), ("SceSysCore", 2)]
                         if self.game_running:
-                            procs.append(("eboot.bin", GAME_PID))
+                            procs.append(("eboot.bin", self.game_pid))
                         out = b"".join(n.encode().ljust(32, b"\0") + struct.pack("<i", p) for n, p in procs)
                         c.sendall(u32(OK) + u32(len(procs)) + out)
                     elif cmd == 0xBDAA000A:
                         (pid,) = struct.unpack("<i", body)
-                        if pid == GAME_PID and self.game_running:
+                        if pid == self.game_pid and self.game_running:
                             info = (struct.pack("<i", pid) + b"eboot.bin".ljust(40, b"\0") +
                                     b"/app0/eboot.bin".ljust(64, b"\0") + TID.encode().ljust(16, b"\0") +
                                     f"UP0002-{TID}_00-BO2".encode().ljust(64, b"\0"))
@@ -227,16 +316,34 @@ class SimConsole:
                             c.sendall(u32(OK) + info)
                     elif cmd == 0xBDAA0004:
                         (pid,) = struct.unpack("<i", body)
-                        if pid != GAME_PID or not self.game_running:
+                        if pid != self.game_pid or not self.game_running:
                             c.sendall(u32(ERR))
                             continue
                         maps = self._maps()
                         out = b"".join(n.encode().ljust(32, b"\0") + struct.pack("<QQQH", s, e, 0, p)
                                        for n, s, e, p in maps)
                         c.sendall(u32(OK) + u32(len(maps)) + out)
+                    elif cmd == 0xBDAA0002:  # PROC_READ
+                        pid, addr, n = struct.unpack("<iQI", body)
+                        data = self.mem.read(addr, n) if pid == self.game_pid and self.game_running else None
+                        c.sendall(u32(OK) + data if data is not None else u32(ERR))
+                    elif cmd == 0xBDAA0003:  # PROC_WRITE
+                        pid, addr, n = struct.unpack("<iQI", body)
+                        if pid != self.game_pid or not self.game_running or self.mem._find(addr, n) is None:
+                            c.sendall(u32(ERR))
+                            continue
+                        c.sendall(u32(OK))
+                        self.mem.write(addr, rx(n))
+                        c.sendall(u32(OK))
+                    elif cmd == 0xBDAA000B:  # PROC_ALLOC
+                        pid, n = struct.unpack("<iI", body)
+                        a = self.mem.alloc(n) if pid == self.game_pid and self.game_running else 0
+                        c.sendall(u32(OK) + struct.pack("<Q", a))
+                    elif cmd == 0xBDAA000C:  # PROC_FREE
+                        c.sendall(u32(OK))
                     elif cmd == 0xBDAA0007:
                         pid, size = struct.unpack("<iI", body)
-                        if pid != GAME_PID or not self.game_running:
+                        if pid != self.game_pid or not self.game_running:
                             c.sendall(u32(ERR))
                             continue
                         c.sendall(u32(OK))

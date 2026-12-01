@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -20,6 +21,9 @@ from PySide6.QtWidgets import (
 from .. import __version__, config as config_mod, logsetup
 from ..compat import Method, Report, analyze, write_manifest
 from ..history import History
+from ..formats import gsc as gscfmt
+from ..gsc_compiler import CompileError, compile_source, find_compiler
+from ..gsc_inject import GscInjectError, GscInjector
 from ..injector import ConsoleStatus, InjectError, Injector
 from .theme import STYLESHEET, COLORS
 
@@ -47,7 +51,7 @@ class Worker(QRunnable):
         try:
             res = self.fn(*self.args, self.signals.progress.emit)
             self.signals.done.emit(res)
-        except InjectError as e:
+        except (InjectError, GscInjectError, CompileError) as e:
             self.signals.failed.emit(str(e))
         except Exception as e:  # noqa: BLE001 - never let a worker crash the app
             log.debug("worker crash\n%s", traceback.format_exc())
@@ -100,6 +104,9 @@ class MainWindow(QMainWindow):
         self.payload_data: bytes = b""
         self.busy = False
         self._workers: set[Worker] = set()
+        self.cancel_event = threading.Event()
+        self.gsc_data: bytes = b""
+        self.gsc_name = ""
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
         self.resize(1180, 820)
@@ -264,7 +271,10 @@ class MainWindow(QMainWindow):
         for w in (self.btn_inject, self.btn_verify, self.btn_unload, self.btn_manifest):
             row.addWidget(w)
         pl.addLayout(row)
-        rl.addWidget(g_pl, 1)
+        self.right_tabs = QTabWidget()
+        self.right_tabs.addTab(g_pl, "Mod menu payload (.prx / .elf)")
+        self.right_tabs.addTab(self._build_gsc_tab(), "GSC injector")
+        rl.addWidget(self.right_tabs, 1)
         split.addWidget(right)
         split.setSizes([430, 720])
 
@@ -296,6 +306,66 @@ class MainWindow(QMainWindow):
         quit_act.setShortcut("Ctrl+Q")
         quit_act.triggered.connect(self.close)
         self.addAction(quit_act)
+
+    def _build_gsc_tab(self) -> QWidget:
+        w = QGroupBox("GSC script (Black Ops II / T6)")
+        lay = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.gsc_path = QLineEdit()
+        self.gsc_path.setPlaceholderText("Select a .gsc source file or a compiled T6 script (.gscbin / compiled .gsc)")
+        self.gsc_path.returnPressed.connect(self.on_gsc_load)
+        b = QPushButton("Browse…")
+        b.clicked.connect(self.on_gsc_browse)
+        row.addWidget(self.gsc_path, 1)
+        row.addWidget(b)
+        lay.addLayout(row)
+        form = QFormLayout()
+        self.gsc_target = QLineEdit(self.cfg.gsc.target_script)
+        self.gsc_target.setToolTip("Script asset whose buffer is replaced. Your script must provide its "
+                                   "entry points (for _clientids: init()).")
+        form.addRow("Replace asset", self.gsc_target)
+        exe = find_compiler(self.cfg.gsc.compiler)
+        self.gsc_compiler_lbl = QLabel(f"{exe}  ({' '.join(self.cfg.gsc.compiler_args)})" if exe else
+                                       f"'{self.cfg.gsc.compiler}' not found - source files can't be compiled "
+                                       "(install xensik/gsc-tool or select a compiled script)")
+        self.gsc_compiler_lbl.setObjectName("muted")
+        self.gsc_compiler_lbl.setWordWrap(True)
+        form.addRow("Compiler", self.gsc_compiler_lbl)
+        lay.addLayout(form)
+        self.gsc_verdict = QLabel("No script selected")
+        self.gsc_verdict.setObjectName("verdict")
+        lay.addWidget(self.gsc_verdict)
+        self.gsc_view = QPlainTextEdit()
+        self.gsc_view.setReadOnly(True)
+        self.gsc_view.setObjectName("mono")
+        lay.addWidget(self.gsc_view, 1)
+        note = QLabel("How it works: ps4debug (sent via GoldHEN's BinLoader) searches the running game's memory "
+                      "for the asset, checks its layout and byte order against live data, writes your compiled "
+                      "script into the game and repoints the asset. Inject while in the main menu or pre-game "
+                      "lobby; the script runs when the next match loads.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        lay.addWidget(note)
+        self.chk_offline_gsc = QCheckBox("I will only use this offline / in private local matches")
+        self.chk_offline_gsc.toggled.connect(self._update_buttons)
+        lay.addWidget(self.chk_offline_gsc)
+        row = QHBoxLayout()
+        self.btn_gsc_compile = QPushButton("Compile")
+        self.btn_gsc_compile.clicked.connect(self.on_gsc_compile)
+        self.btn_gsc_inject = QPushButton("Inject GSC")
+        self.btn_gsc_inject.setObjectName("primary")
+        self.btn_gsc_inject.clicked.connect(self.on_gsc_inject)
+        self.btn_gsc_restore = QPushButton("Restore original")
+        self.btn_gsc_restore.clicked.connect(self.on_gsc_restore)
+        self.btn_gsc_dump = QPushButton("Dump current…")
+        self.btn_gsc_dump.setToolTip("Save the script buffer the asset currently points to")
+        self.btn_gsc_dump.clicked.connect(self.on_gsc_dump)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.clicked.connect(self.cancel_event.set)
+        for x in (self.btn_gsc_compile, self.btn_gsc_inject, self.btn_gsc_restore, self.btn_gsc_dump, self.btn_cancel):
+            row.addWidget(x)
+        lay.addLayout(row)
+        return w
 
     # ------------------------------------------------------------ logging --
     def _hook_logging(self) -> None:
@@ -392,6 +462,15 @@ class MainWindow(QMainWindow):
         self.btn_dbg.setEnabled(idle and connected and not dbg)
         self.btn_reboot.setEnabled(idle and dbg)
         self.btn_disconnect.setEnabled(idle and st is not None)
+        game_up = bool(st and st.game.running)
+        src = self.gsc_path.text().strip()
+        self.btn_gsc_compile.setEnabled(idle and bool(src) and not self.gsc_data and
+                                        find_compiler(self.cfg.gsc.compiler) is not None)
+        self.btn_gsc_inject.setEnabled(idle and dbg and game_up and bool(self.gsc_data) and
+                                       self.chk_offline_gsc.isChecked())
+        self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
+        self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
+        self.btn_cancel.setEnabled(not idle)
 
     # ------------------------------------------------------------ actions --
     def on_connect(self) -> None:
@@ -585,6 +664,114 @@ class MainWindow(QMainWindow):
         except OSError as e:
             log.error("Manifest not written: %s", e)
         self.on_analyze()
+
+    # ---------------------------------------------------------------- GSC --
+    def _gsc_injector(self) -> GscInjector:
+        self.cfg.gsc.target_script = self.gsc_target.text().strip() or self.cfg.gsc.target_script
+        inj = self._injector()
+        self.cancel_event.clear()
+        return GscInjector(self.cfg, self.profile, inj._dbg, self.history, self.cancel_event)
+
+    def on_gsc_browse(self) -> None:
+        d = str(Path(self.cfg.payload_dir).expanduser())
+        p, _ = QFileDialog.getOpenFileName(self, "Select GSC script", d,
+                                           "GSC scripts (*.gsc *.gscbin *.csc);;All files (*)")
+        if p:
+            self.gsc_path.setText(p)
+            self.on_gsc_load()
+
+    def _show_gsc(self, data: bytes, name: str, origin: str) -> None:
+        info = gscfmt.parse(data)
+        if info.ok:
+            self.gsc_data, self.gsc_name = data, name
+            self.gsc_verdict.setText("Ready to inject: valid compiled T6 script")
+            self.gsc_verdict.setStyleSheet(f"color: {COLORS['ok']}; font-weight: 600;")
+        else:
+            self.gsc_data = b""
+            self.gsc_verdict.setText("Invalid compiled script")
+            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
+        h = info.header
+        lines = [f"{name}  ({origin})", info.summary()]
+        if h:
+            lines.append(f"cseg @0x{h.cseg_offset:X}  exports @0x{h.exports_offset:X}  imports @0x{h.imports_offset:X}"
+                         f"  strings fixups {h.stringtablefixup_count}")
+        lines += [f"problem: {p}" for p in info.problems]
+        lines.append("Byte order is checked against the game's own script at injection time.")
+        self.gsc_view.setPlainText("\n".join(lines))
+        self._update_buttons()
+
+    def on_gsc_load(self) -> None:
+        p = Path(self.gsc_path.text().strip()).expanduser()
+        self.gsc_data = b""
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            self.gsc_verdict.setText(f"Cannot read file: {e}")
+            self._update_buttons()
+            return
+        if gscfmt.is_compiled(data):
+            self._show_gsc(data, p.name, "compiled")
+        elif gscfmt.looks_like_source(data):
+            self.gsc_verdict.setText("GSC source: compile it first")
+            self.gsc_verdict.setStyleSheet(f"color: {COLORS['warn']}; font-weight: 600;")
+            self.gsc_view.setPlainText(data[:4000].decode("utf-8", "replace"))
+            if find_compiler(self.cfg.gsc.compiler):
+                self.on_gsc_compile()
+        else:
+            self.gsc_verdict.setText("Not a GSC script (no T6 magic, not source text)")
+            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
+            self.gsc_view.clear()
+        self._update_buttons()
+
+    def on_gsc_compile(self) -> None:
+        p = Path(self.gsc_path.text().strip()).expanduser()
+        g = self.cfg.gsc
+
+        def job(progress):
+            progress(20, f"Compiling {p.name} with {g.compiler}")
+            r = compile_source(p, g.compiler, list(g.compiler_args))
+            progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
+            return r
+
+        def done(r, err):
+            if r:
+                if r.log:
+                    log.info(r.log)
+                self._show_gsc(r.data, p.stem + ".gsc", f"compiled from source -> {r.output_name}")
+                out = p.with_suffix(".gscbin")
+                try:
+                    if not out.exists():
+                        out.write_bytes(r.data)
+                        log.info("Saved compiled script to %s", out)
+                except OSError:
+                    pass
+            elif err:
+                self.gsc_verdict.setText("Compilation failed (see console)")
+
+        self._run("Compiling", job, done)
+
+    def on_gsc_inject(self) -> None:
+        if QMessageBox.question(
+                self, "Inject GSC",
+                f"Replace '{self.gsc_target.text().strip()}' in the running game with {self.gsc_name}?\n\n"
+                "Do this from the main menu or pre-game lobby. If the script is broken the game may "
+                "crash when the match loads.") != QMessageBox.Yes:
+            return
+        try:
+            config_mod.save(self.cfg)
+        except OSError:
+            pass
+        self._run("Injecting GSC", self._gsc_injector().inject, self._on_injected, self.gsc_data, self.gsc_name)
+
+    def on_gsc_restore(self) -> None:
+        self._run("Restoring GSC", self._gsc_injector().restore, self._on_injected)
+
+    def on_gsc_dump(self) -> None:
+        p, _ = QFileDialog.getSaveFileName(self, "Save script buffer",
+                                           str(Path(self.cfg.payload_dir).expanduser() / "dump.gscbin"),
+                                           "Compiled GSC (*.gscbin)")
+        if p:
+            self._run("Dumping script", self._gsc_injector().dump_original, self._on_injected, Path(p))
 
     def on_reboot(self) -> None:
         if QMessageBox.warning(self, "Reboot PS4",

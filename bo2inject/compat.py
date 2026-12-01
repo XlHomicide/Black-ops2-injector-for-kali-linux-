@@ -158,8 +158,7 @@ def analyze(path: Path, data: bytes, cfg: Config, profile: GameProfile,
         r.add("Architecture", Status.FAIL, f"not a PS4 binary ({fmt.machine})")
     elif fmt.kind is Kind.GSC_T6:
         r.add("Architecture", Status.FAIL,
-              "compiled GSC script, not native code. Injecting GSC needs version-specific "
-              "engine offsets for the PS4 port, which this tool does not ship (see README).")
+              "compiled GSC script, not a native plugin/ELF: use the 'GSC injector' tab instead.")
     elif fmt.kind is Kind.PS4_BIN:
         r.add("Architecture", Status.FAIL,
               "raw .bin payloads run system-wide via GoldHEN's BinLoader (e.g. ps4debug); "

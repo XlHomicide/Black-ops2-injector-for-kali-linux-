@@ -21,6 +21,27 @@ wait_seconds = 20.0       # how long to wait for port 744 after sending the payl
 notify = true             # show a toast on the PS4 after verified operations
 notify_type = 222
 
+[gsc]
+# Script asset whose buffer is replaced. _clientids is the conventional BO2 MP
+# target; your script must define the functions it provides (init()).
+target_script = "maps/mp/gametypes/_clientids.gsc"
+# External compiler for .gsc SOURCE files (xensik/gsc-tool). {input} = source path.
+# gsc-tool has no PS4 T6 target; "-s pc" gives little-endian output, and the
+# injector checks it against the game's own script before writing.
+compiler = "gsc-tool"
+compiler_args = ["-m", "comp", "-g", "t6", "-s", "pc", "{input}"]
+# Asset header layout. -1 = detect automatically from live memory (recommended).
+name_offset = 0
+buffer_offset = -1
+len_offset = -1
+# Skip the memory search by giving the asset header address (only from a
+# verified source; it is validated before use). 0 = search.
+asset_address = 0
+scan_exec = false         # also search executable regions (slower)
+max_region_mb = 1024.0    # skip single regions larger than this
+max_scan_mb = 4096.0      # total read budget per search pass
+chunk_kb = 1024           # PROC_READ chunk size
+
 [paths]
 payload_dir = "~/bo2-payloads"
 

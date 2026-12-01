@@ -252,6 +252,22 @@ class PS4Debug:
         self._sendall(data)
         self._check_status("PROC_WRITE (data)")
 
+    def alloc(self, pid: int, length: int) -> int:
+        """CMD_PROC_ALLOC. Upstream client documents the memory as RWX.
+        The server does not report failures (it always sends CMD_SUCCESS),
+        so a zero address is treated as failure and callers must verify."""
+        self._send_cmd(CMD_PROC_ALLOC, struct.pack("<iI", pid, length))
+        self._check_status("PROC_ALLOC")
+        (addr,) = struct.unpack("<Q", self._recv_exact(8))
+        if addr == 0:
+            raise PS4DebugError("PROC_ALLOC returned a NULL address")
+        return addr
+
+    def free(self, pid: int, address: int, length: int) -> None:
+        """CMD_PROC_FREE. Upstream never reports failure."""
+        self._send_cmd(CMD_PROC_FREE, struct.pack("<iQI", pid, address, length))
+        self._check_status("PROC_FREE")
+
     def load_elf(self, pid: int, elf: bytes) -> None:
         """CMD_PROC_ELF: ps4debug maps the ELF into `pid` and starts it."""
         self._send_cmd(CMD_PROC_ELF, struct.pack("<iI", pid, len(elf)))
