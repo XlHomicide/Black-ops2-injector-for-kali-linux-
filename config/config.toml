@@ -42,6 +42,19 @@ max_region_mb = 1024.0    # skip single regions larger than this
 max_scan_mb = 4096.0      # total read budget per search pass
 chunk_kb = 1024           # PROC_READ chunk size
 
+[deadops]
+# DeadOps (github.com/ItsJokerZz/DeadOps, MIT) is a third-party GoldHEN
+# plugin, NOT written or shipped by this project. You must build/obtain
+# DeadOps.sprx yourself and load it before using this method. Its own
+# documentation does not confirm support for FW 14.02 / GoldHEN 2.4b18.14 /
+# BO2 1.11 - this app only automates the documented file-drop + log-read
+# mechanism and cannot confirm DeadOps itself is compatible with your setup.
+root = "/data/DeadOps"
+game_folder = "t6_mp"     # t6_mp (BO2 MP), t6_zm (BO2 Zombies), t6_sp (BO2 Campaign)
+log_path = "/data/DeadOps/log.txt"
+poll_seconds = 15.0       # how long to wait for a log line after uploading
+poll_interval = 1.0
+
 [paths]
 payload_dir = "~/bo2-payloads"
 

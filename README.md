@@ -26,6 +26,7 @@ instead of trusting that a command worked.
 | What provides live process access? | **ps4debug** (third-party, port 744). **ps4debug-NG 1.3.4** is reported to support 14.02. Its protocol is open source and is implemented here. | ps4debug source; scene reports for -NG |
 | Is there a BO2 1.11 PS4 menu? | Community menus exist. One example is *R3D AC1D* v3.52, whose author says it is "Loaded using GoldHEN Plugin loading system" for 1.11. This tool **does not bundle or download** any menu; you supply your own. | Author's README (unverified by me) |
 | BO2 PS4 Title ID | **CUSA57548** is community-reported (from a forum post about a 1.10 loader). Other regions are unconfirmed, so the app reads the real ID from your console. | Low; the app verifies it at runtime |
+| Do other community GSC tools confirm this works? | **SPOMEN** (aban-waleed/SPOMEN) patches the same kind of script asset header (name/length/buffer pointers) this app patches, but uses hard-coded memory offsets for one specific game build, with no stated Title ID, firmware or GoldHEN version. **DeadOps** (ItsJokerZz/DeadOps, MIT) is a GoldHEN-loadable SPRX that detours `DB_FindXAssetHeader` and redirects script loads to files you drop in its folder, compiling plain `.gsc` source on console; its README states no firmware/Title ID/game-version support matrix either. Both confirm the PS4 port's script VM *is* reachable and scriptable, but **neither is confirmed for FW 14.02 / GoldHEN 2.4b18.14 / BO2 1.11** by its own authors. | Source read directly; both tools' own docs are silent on exact compatibility |
 
 **Conclusion.** Injection is feasible through two real mechanisms:
 
@@ -133,6 +134,14 @@ Command-line helpers (no GUI needed):
 
 ![GSC tab](docs/gsc_screenshot.png)
 
+The GSC tab manages a **list** of `.gsc`/`.gscbin`/`.csc` files: **Add files…** accepts a
+multi-select, and each row shows its filename, size, SHA-256 and detected format. Selecting a row
+runs the compatibility check for it. Two transfer methods are supported, chosen from the
+**Transfer method** dropdown; both are modular (`gsc_inject.py` and `gsc_loaders.py`) so another
+method can be added later without touching either.
+
+### Method 1: Direct memory patch (ps4debug) - recommended
+
 **Requirements:** GoldHEN, plus ps4debug loaded through the app. The "payload" that does the work
 on the console is ps4debug, sent over GoldHEN's BinLoader. For source files you also need the
 [gsc-tool](https://github.com/xensik/gsc-tool) compiler on your PATH. Build it from source on Linux
@@ -140,11 +149,9 @@ on the console is ps4debug, sent over GoldHEN's BinLoader. For source files you 
 
 1. Load ps4debug and start BO2. Go to the **main menu or a pre-game lobby** (a multiplayer fastfile
    must be loaded so the script asset is in memory).
-2. Open the **GSC injector** tab and browse to:
-   * a **source** `.gsc`. It is compiled with `gsc-tool -m comp -g t6 -s pc <file>` (configurable),
-     and the result is saved next to it as `.gscbin`; or
-   * an already **compiled** T6 script (magic `80 47 53 43 0D 0A 00 06`). The header is parsed and
-     checked (offsets, code segment, exports).
+2. Add a **source** `.gsc` (compiled with `gsc-tool -m comp -g t6 -s pc <file>`, configurable, and
+   saved next to it as `.gscbin`) or an already-**compiled** T6 script (magic
+   `80 47 53 43 0D 0A 00 06`; the header is parsed and checked).
 3. **Replace asset** defaults to `maps/mp/gametypes/_clientids.gsc`, the conventional BO2 MP target.
    Your script replaces it, so it must define the functions the game calls on it: `init()`.
 4. Tick the offline box and click **Inject GSC**. Then start a private match or custom game. The
@@ -178,6 +185,41 @@ Notes:
 * The allocation is not freed on restore, because the script VM may still reference code it already
   linked. Freeing it could crash the game. It is a few KB and disappears when the game closes.
 
+### Method 2: DeadOps SPRX loader (file drop, third-party, unverified)
+
+[DeadOps](https://github.com/ItsJokerZz/DeadOps) (MIT) is a **separate, third-party GoldHEN
+plugin that this project does not write, build, or ship**. Per its public source: it detours
+`DB_FindXAssetHeader` and, for BO2 multiplayer, redirects any `maps/mp/.../<name>.gsc` asset load
+to a file you drop at `/data/DeadOps/t6_mp/<same path>`; if that file isn't already compiled it
+compiles it on console from plain GSC source; it logs what happened to `/data/DeadOps/log.txt`
+("`[T6] loaded %s from %s (%zu bytes)`" or "`[T6] compile FAILED %s: %s`"). **DeadOps' own README
+names no firmware, Title ID or game-version support matrix**, so this tool cannot confirm it is
+compatible with FW 14.02 / GoldHEN 2.4b18.14 / BO2 1.11 - you take on that risk yourself.
+
+To use it: build or obtain `DeadOps.sprx` yourself, load it (as a GoldHEN plugin via the existing
+PRX tab, or via NexusFramework), select **DeadOps SPRX loader** as the transfer method, and click
+**Transfer to DeadOps**. The app will:
+1. Check `/data/DeadOps` exists over FTP (only evidence the plugin is *installed*, not that it is
+   *loaded*).
+2. Upload your file to `/data/DeadOps/<game_folder>/<name>`, read it back, and compare SHA-256.
+3. Poll `log.txt` for up to `poll_seconds` for a line naming your file. A "loaded" line is reported
+   **verified**; a "compile FAILED" line is reported as a failure; a timeout is reported as **not
+   verified** (not necessarily failed - DeadOps only (re)loads a path when the game next requests
+   it, so nothing happens until you load a map that uses it).
+
+### Execution beacon (either method)
+
+Tick **Add execution beacon when compiling** before compiling a *source* script. It splices one
+line into `init()`:
+```
+level.bo2ix_beacon = "BO2IX" + getTime() + "_<16-hex-nonce>";
+```
+The two halves are literal strings in the compiled bytecode; the joined value can only exist in
+memory if the VM executed that line. After injecting, click **Verify execution**: it searches the
+game's memory (over ps4debug) for the joined marker. A hit is strong evidence the script ran; a
+miss is reported as "not observed" (never as proof of failure), because whether the PS4 port keeps
+script strings as plain readable bytes is not documented.
+
 ### Payload manifest (optional, recommended)
 Put a `<file>.manifest.json` next to the payload:
 ```json
@@ -196,8 +238,9 @@ Put a `<file>.manifest.json` next to the payload:
 ## 6. Configuration
 
 `~/.config/bo2-injector/config.toml` holds the ports, GoldHEN paths, the ps4debug payload path,
-game profiles (Title IDs, `title_match` strings, supported versions) and `[[known_issues]]` hashes
-to block. Logs are written to `~/.local/state/bo2-injector/injector.log` and history to
+the `[gsc]` asset-search/compiler settings, the `[deadops]` folder/log/timeout settings, game
+profiles (Title IDs, `title_match` strings, supported versions) and `[[known_issues]]` hashes to
+block. Logs are written to `~/.local/state/bo2-injector/injector.log` and history to
 `~/.local/state/bo2-injector/history.jsonl`.
 
 **Adding another game version or game later:** add or extend a `[games.<key>]` profile. Adding a new
@@ -217,6 +260,11 @@ verified workflow in `injector.py`.
 | Verify says "NOT mapped" | Restart the game after installing. Make sure plugin loading is enabled in GoldHEN. Check the Title ID section in `plugins.ini`. The plugin may also have failed to load (wrong version or SDK). |
 | Game crashes on boot after install | The menu doesn't match your game version. Click **Unload / disable** (or delete the line from `/data/GoldHEN/plugins.ini` over FTP) and restart. A backup of `plugins.ini` is kept as `plugins.ini.bak-<timestamp>`. |
 | GUI won't start: `libEGL`/`xcb` errors | Run `./install.sh` again (it installs the Qt libs), or `sudo apt install libegl1 libxcb-cursor0`. |
+| GSC "not found in game memory" | Not a multiplayer map/lobby loaded yet (the asset only exists while its fastfile is mapped in), or `max_scan_mb` was exhausted before the needle was found - raise it. |
+| GSC "byte-order mismatch" | Your script was compiled `-s ps3` (or another big-endian target). Recompile `-s pc`. |
+| DeadOps "does not exist on the console" | `/data/DeadOps` wasn't found over FTP: DeadOps isn't installed, or hasn't been loaded yet this boot. |
+| DeadOps transfer "not verified" after a timeout | The upload itself still succeeded (verified by hash); DeadOps only logs a load when the game next requests that script path - load a map that uses it, or raise `[deadops] poll_seconds`. |
+| "Verify execution" says beacon not observed | Not proof the script didn't run - the function containing it may not have executed yet, or string storage on this build may differ from what was assumed. |
 
 ## 8. Limitations (be aware)
 
@@ -237,6 +285,20 @@ verified workflow in `injector.py`.
   gsc-tool's `-s pc` output is accepted by the port's script VM. The byte-order check is a necessary
   condition, not a guarantee. A broken script can crash the game when the match loads.
 * **Injected GSC takes effect when the script is next loaded** (match or map load), not instantly.
+* **No GSC execution has been verified on real hardware, by either method.** The direct-patch method's
+  own result checks (SHA-256 read-back, struct re-validation after write) only prove the *write*
+  succeeded, not that the game's script VM subsequently executed the new bytecode; the execution
+  beacon is the closest thing to real proof this app can produce, and it still has not been run
+  against a real PS4. The simulated-console tests in `tests/test_gsc.py` and `tests/test_gsc_scripts.py`
+  prove the injector's own logic (memory scanning, struct validation, SHA-256 checks, FTP upload +
+  log-line parsing, timeout/error handling) against a hand-built fixture, not against real firmware,
+  GoldHEN or ps4debug-NG - never read a passing test here as evidence that a script executed on
+  hardware.
+* **The DeadOps method depends entirely on a third-party plugin** (github.com/ItsJokerZz/DeadOps,
+  MIT) this project does not write, build, audit, or ship. Its own documentation gives no
+  firmware/Title ID/game-version compatibility list, so this app's "verified" result for that method
+  means only "DeadOps' own log said it loaded the file" - not that this project has confirmed DeadOps
+  itself works on FW 14.02 / GoldHEN 2.4b18.14 / BO2 1.11.
 * **ELF injection** depends on ps4debug's in-process loader. Code loaded this way cannot be unloaded live.
 * **Raw `.bin` payloads** have no header, so their architecture can't be verified. They're only accepted
   for BinLoader (ps4debug), never as game menus.
@@ -249,7 +311,7 @@ verified workflow in `injector.py`.
 
 ```bash
 ./install.sh --dev
-.venv/bin/python -m pytest -q          # 31 tests against the simulated console
+.venv/bin/python -m pytest -q          # 51 tests against the simulated console
 .venv/bin/python tests/sim_console.py --dbg   # run a fake PS4 on localhost for UI work
 ```
 
@@ -261,8 +323,10 @@ ps4-bo2-injector/
 │   ├── compat.py          payload compatibility checker + manifests
 │   ├── game.py            Title ID / version / process detection
 │   ├── injector.py        verified workflows (probe, ps4debug, plugin, ELF, reboot)
-│   ├── gsc_inject.py      GSC asset search, validation, inject/restore/dump
+│   ├── gsc_inject.py      GSC asset search, validation, inject/restore/dump, execution beacon scan
 │   ├── gsc_compiler.py    gsc-tool wrapper for .gsc source
+│   ├── gsc_scripts.py     multi-file manager, per-file compatibility report, beacon builder
+│   ├── gsc_loaders.py     DeadOps file-drop + log-verified transfer (third-party plugin)
 │   ├── formats/gsc.py     T6 gscobj header parser/validator
 │   ├── history.py         JSONL injection history
 │   ├── logsetup.py        rotating log + GUI log bridge
@@ -272,14 +336,16 @@ ps4-bo2-injector/
 │   ├── net/ps4debug.py    ps4debug protocol client
 │   └── gui/               PySide6 window + dark theme
 ├── config/config.toml     default configuration
-├── tests/                 simulated console + test suite
+├── tests/                 simulated console + test suite (test_gsc.py, test_gsc_scripts.py, test_injector.py)
 ├── install.sh / run.sh
 └── requirements*.txt
 ```
 
 Sources: GoldHEN README and plugin repository (github.com/GoldHEN); ps4debug protocol
 (github.com/jogolden/ps4debug, `protocol.h` and `libdebug/csharp`); scene reports on GoldHEN
-2.4b18.14 / FW 14.02 and the Iron Galaxy BO2 port.
+2.4b18.14 / FW 14.02 and the Iron Galaxy BO2 port; gsc-tool (github.com/xensik/gsc-tool);
+SPOMEN (github.com/aban-waleed/SPOMEN) and DeadOps (github.com/ItsJokerZz/DeadOps) source, read
+directly to determine the actual script-asset layout and loader mechanisms described above.
 
 ## License
 

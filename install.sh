@@ -56,3 +56,8 @@ echo "[*] Self-test"
 .venv/bin/python -c "import PySide6, bo2inject; print('PySide6', PySide6.__version__, '- bo2inject', bo2inject.__version__)"
 echo
 echo "[+] Done. Start it from the application menu ('BO2 PS4 Injector') or with: $HERE/run.sh"
+echo "[*] GSC injector: compiling .gsc SOURCE files needs gsc-tool on your PATH"
+echo "    (github.com/xensik/gsc-tool - 'premake5 gmake && make'). Already-compiled"
+echo "    .gscbin/.gsc scripts work without it. The optional DeadOps transfer method"
+echo "    needs a separately-built DeadOps.sprx (github.com/ItsJokerZz/DeadOps) you"
+echo "    load on the console yourself - neither is installed by this script."

@@ -24,6 +24,8 @@ from ..history import History
 from ..formats import gsc as gscfmt
 from ..gsc_compiler import CompileError, compile_source, find_compiler
 from ..gsc_inject import GscInjectError, GscInjector
+from ..gsc_loaders import DeadOpsError, DeadOpsTransfer
+from ..gsc_scripts import Kind as GscKind, ScriptCollection, analyze as analyze_gsc, make_beacon, splice_beacon
 from ..injector import ConsoleStatus, InjectError, Injector
 from .theme import STYLESHEET, COLORS
 
@@ -51,7 +53,7 @@ class Worker(QRunnable):
         try:
             res = self.fn(*self.args, self.signals.progress.emit)
             self.signals.done.emit(res)
-        except (InjectError, GscInjectError, CompileError) as e:
+        except (InjectError, GscInjectError, CompileError, DeadOpsError) as e:
             self.signals.failed.emit(str(e))
         except Exception as e:  # noqa: BLE001 - never let a worker crash the app
             log.debug("worker crash\n%s", traceback.format_exc())
@@ -107,6 +109,12 @@ class MainWindow(QMainWindow):
         self.cancel_event = threading.Event()
         self.gsc_data: bytes = b""
         self.gsc_name = ""
+        self.gsc_collection = ScriptCollection()
+        self.gsc_report = None
+        self.gsc_beacon = None          # the Beacon spliced into the script last compiled
+        self.gsc_beacon_name = ""
+        self._deadops_ok: bool | None = None   # None = not checked yet
+        self._gsc_live_endian: str | None = None
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
         self.resize(1180, 820)
@@ -310,20 +318,47 @@ class MainWindow(QMainWindow):
     def _build_gsc_tab(self) -> QWidget:
         w = QGroupBox("GSC script (Black Ops II / T6)")
         lay = QVBoxLayout(w)
+
         row = QHBoxLayout()
-        self.gsc_path = QLineEdit()
-        self.gsc_path.setPlaceholderText("Select a .gsc source file or a compiled T6 script (.gscbin / compiled .gsc)")
-        self.gsc_path.returnPressed.connect(self.on_gsc_load)
-        b = QPushButton("Browse…")
-        b.clicked.connect(self.on_gsc_browse)
-        row.addWidget(self.gsc_path, 1)
-        row.addWidget(b)
+        self.btn_gsc_add = QPushButton("Add files…")
+        self.btn_gsc_add.clicked.connect(self.on_gsc_browse)
+        self.btn_gsc_remove = QPushButton("Remove")
+        self.btn_gsc_remove.clicked.connect(self.on_gsc_remove)
+        row.addWidget(self.btn_gsc_add)
+        row.addWidget(self.btn_gsc_remove)
+        row.addStretch(1)
         lay.addLayout(row)
+
+        self.gsc_table = QTableWidget(0, 4)
+        self.gsc_table.setHorizontalHeaderLabels(["File", "Size", "SHA-256", "Format"])
+        self.gsc_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.gsc_table.verticalHeader().setVisible(False)
+        self.gsc_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.gsc_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.gsc_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.gsc_table.setMaximumHeight(140)
+        self.gsc_table.itemSelectionChanged.connect(self.on_gsc_table_selected)
+        lay.addWidget(self.gsc_table)
+
+        # hidden path field: tracks the currently-selected file; still used
+        # by on_gsc_load/compile/inject exactly as before multi-select existed
+        self.gsc_path = QLineEdit()
+        self.gsc_path.setVisible(False)
+
         form = QFormLayout()
         self.gsc_target = QLineEdit(self.cfg.gsc.target_script)
-        self.gsc_target.setToolTip("Script asset whose buffer is replaced. Your script must provide its "
-                                   "entry points (for _clientids: init()).")
+        self.gsc_target.setToolTip("Script asset whose buffer is replaced (direct-patch method only). Your "
+                                   "script must provide its entry points (for _clientids: init()).")
         form.addRow("Replace asset", self.gsc_target)
+        self.gsc_method = QComboBox()
+        self.gsc_method.addItem("Direct memory patch (ps4debug) - recommended", "ps4debug_patch")
+        self.gsc_method.addItem("DeadOps SPRX loader (file drop, third-party, unverified)", "deadops_sprx")
+        self.gsc_method.setToolTip("DeadOps is a separate, third-party GoldHEN plugin you must install "
+                                   "yourself (github.com/ItsJokerZz/DeadOps). This app only automates "
+                                   "uploading files to it and reading the log it documents writing; it "
+                                   "cannot confirm DeadOps itself is compatible with your firmware.")
+        self.gsc_method.currentIndexChanged.connect(self.on_gsc_method_changed)
+        form.addRow("Transfer method", self.gsc_method)
         exe = find_compiler(self.cfg.gsc.compiler)
         self.gsc_compiler_lbl = QLabel(f"{exe}  ({' '.join(self.cfg.gsc.compiler_args)})" if exe else
                                        f"'{self.cfg.gsc.compiler}' not found - source files can't be compiled "
@@ -339,16 +374,23 @@ class MainWindow(QMainWindow):
         self.gsc_view.setReadOnly(True)
         self.gsc_view.setObjectName("mono")
         lay.addWidget(self.gsc_view, 1)
-        note = QLabel("How it works: ps4debug (sent via GoldHEN's BinLoader) searches the running game's memory "
-                      "for the asset, checks its layout and byte order against live data, writes your compiled "
-                      "script into the game and repoints the asset. Inject while in the main menu or pre-game "
-                      "lobby; the script runs when the next match loads.")
+        note = QLabel("Direct memory patch: ps4debug (sent via GoldHEN's BinLoader) searches the running game's "
+                      "memory for the asset, checks its layout and byte order against live data, writes your "
+                      "compiled script into the game and repoints the asset. DeadOps loader: uploads your file "
+                      "to a third-party GoldHEN plugin's folder and watches its own log for a load confirmation "
+                      "- you must already have DeadOps.sprx installed and loaded. Either way, transfer while in "
+                      "the main menu or pre-game lobby; the script runs when the next match loads it.")
         note.setWordWrap(True)
         note.setObjectName("muted")
         lay.addWidget(note)
         self.chk_offline_gsc = QCheckBox("I will only use this offline / in private local matches")
         self.chk_offline_gsc.toggled.connect(self._update_buttons)
         lay.addWidget(self.chk_offline_gsc)
+        self.chk_beacon = QCheckBox("Add execution beacon when compiling (source files only, for verification)")
+        self.chk_beacon.setToolTip("Splices a line into init() that builds a unique runtime string. After "
+                                   "injecting, use 'Verify execution' to search the game's memory for it - a "
+                                   "hit is strong evidence the script actually ran.")
+        lay.addWidget(self.chk_beacon)
         row = QHBoxLayout()
         self.btn_gsc_compile = QPushButton("Compile")
         self.btn_gsc_compile.clicked.connect(self.on_gsc_compile)
@@ -360,9 +402,12 @@ class MainWindow(QMainWindow):
         self.btn_gsc_dump = QPushButton("Dump current…")
         self.btn_gsc_dump.setToolTip("Save the script buffer the asset currently points to")
         self.btn_gsc_dump.clicked.connect(self.on_gsc_dump)
+        self.btn_gsc_verify_exec = QPushButton("Verify execution")
+        self.btn_gsc_verify_exec.clicked.connect(self.on_gsc_verify_beacon)
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.clicked.connect(self.cancel_event.set)
-        for x in (self.btn_gsc_compile, self.btn_gsc_inject, self.btn_gsc_restore, self.btn_gsc_dump, self.btn_cancel):
+        for x in (self.btn_gsc_compile, self.btn_gsc_inject, self.btn_gsc_restore, self.btn_gsc_dump,
+                 self.btn_gsc_verify_exec, self.btn_cancel):
             row.addWidget(x)
         lay.addLayout(row)
         return w
@@ -464,12 +509,23 @@ class MainWindow(QMainWindow):
         self.btn_disconnect.setEnabled(idle and st is not None)
         game_up = bool(st and st.game.running)
         src = self.gsc_path.text().strip()
+        method = self.gsc_method.currentData() if hasattr(self, "gsc_method") else "ps4debug_patch"
+        gsc_ready = bool(self.gsc_data) and not (self.gsc_report and self.gsc_report.blocked)
         self.btn_gsc_compile.setEnabled(idle and bool(src) and not self.gsc_data and
                                         find_compiler(self.cfg.gsc.compiler) is not None)
-        self.btn_gsc_inject.setEnabled(idle and dbg and game_up and bool(self.gsc_data) and
-                                       self.chk_offline_gsc.isChecked())
-        self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
-        self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
+        self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
+        if method == "deadops_sprx":
+            self.btn_gsc_inject.setText("Transfer to DeadOps")
+            self.btn_gsc_inject.setEnabled(idle and connected and gsc_ready and self.chk_offline_gsc.isChecked())
+            self.btn_gsc_restore.setEnabled(False)
+            self.btn_gsc_dump.setEnabled(False)
+        else:
+            self.btn_gsc_inject.setText("Inject GSC")
+            self.btn_gsc_inject.setEnabled(idle and dbg and game_up and gsc_ready and
+                                           self.chk_offline_gsc.isChecked())
+            self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
+            self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
+        self.btn_gsc_verify_exec.setEnabled(idle and dbg and game_up and self.gsc_beacon is not None)
         self.btn_cancel.setEnabled(not idle)
 
     # ------------------------------------------------------------ actions --
@@ -672,72 +728,181 @@ class MainWindow(QMainWindow):
         self.cancel_event.clear()
         return GscInjector(self.cfg, self.profile, inj._dbg, self.history, self.cancel_event)
 
+    def _deadops(self) -> DeadOpsTransfer:
+        inj = self._injector()
+        return DeadOpsTransfer(self.cfg, inj._ftp)
+
+    # -- file list -----------------------------------------------------
     def on_gsc_browse(self) -> None:
         d = str(Path(self.cfg.payload_dir).expanduser())
-        p, _ = QFileDialog.getOpenFileName(self, "Select GSC script", d,
-                                           "GSC scripts (*.gsc *.gscbin *.csc);;All files (*)")
-        if p:
-            self.gsc_path.setText(p)
-            self.on_gsc_load()
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select GSC script(s)", d,
+                                                "GSC scripts (*.gsc *.gscbin *.csc);;All files (*)")
+        if not paths:
+            return
+        last = None
+        for p in paths:
+            self.gsc_collection.add(Path(p))
+            last = Path(p)
+        self._refresh_gsc_table()
+        if last is not None:
+            self._select_gsc_row(last)
 
-    def _show_gsc(self, data: bytes, name: str, origin: str) -> None:
-        info = gscfmt.parse(data)
-        if info.ok:
+    def on_gsc_remove(self) -> None:
+        rows = self.gsc_table.selectionModel().selectedRows()
+        if not rows:
+            return
+        path = Path(self.gsc_table.item(rows[0].row(), 0).data(Qt.UserRole))
+        self.gsc_collection.remove(path)
+        self._refresh_gsc_table()
+        self.gsc_path.setText("")
+        self.gsc_data = b""
+        self.gsc_report = None
+        self.gsc_verdict.setText("No script selected")
+        self.gsc_view.clear()
+        self._update_buttons()
+
+    def _refresh_gsc_table(self) -> None:
+        self.gsc_table.setRowCount(0)
+        for gf in self.gsc_collection.all():
+            r = self.gsc_table.rowCount()
+            self.gsc_table.insertRow(r)
+            name_item = QTableWidgetItem(gf.name)
+            name_item.setData(Qt.UserRole, str(gf.path.resolve()))
+            cells = [name_item, QTableWidgetItem(f"{gf.size:,} B"),
+                    QTableWidgetItem(gf.short_hash()), QTableWidgetItem(gf.format_label())]
+            if not gf.is_usable:
+                for c in cells:
+                    c.setForeground(QColor(COLORS["bad"]))
+            for c, item in enumerate(cells):
+                self.gsc_table.setItem(r, c, item)
+
+    def _select_gsc_row(self, path: Path) -> None:
+        target = str(path.resolve())
+        for r in range(self.gsc_table.rowCount()):
+            if self.gsc_table.item(r, 0).data(Qt.UserRole) == target:
+                self.gsc_table.selectRow(r)
+                return
+
+    def on_gsc_table_selected(self) -> None:
+        rows = self.gsc_table.selectionModel().selectedRows()
+        if not rows:
+            return
+        path = self.gsc_table.item(rows[0].row(), 0).data(Qt.UserRole)
+        self.gsc_path.setText(path)
+        self.on_gsc_load()
+
+    def on_gsc_method_changed(self) -> None:
+        if self._current_method() == "deadops_sprx" and self.status and self.status.reachable and not self.busy:
+            self._run("Checking DeadOps", lambda progress: self._deadops().folder_present(), self._on_deadops_checked)
+        else:
+            self.on_gsc_load()  # re-run compatibility analysis for the new method
+        self._update_buttons()
+
+    def _on_deadops_checked(self, res, err) -> None:
+        self._deadops_ok = res if err is None else None
+        self.on_gsc_load()
+
+    # -- compatibility / loading -----------------------------------------
+    def _current_method(self) -> str:
+        return self.gsc_method.currentData() or "ps4debug_patch"
+
+    def _show_gsc(self, data: bytes, name: str, origin: str, gf=None) -> None:
+        info = gscfmt.parse(data) if gscfmt.is_compiled(data) else None
+        method = self._current_method()
+        st = self.status
+        if gf is not None:
+            game_endian = getattr(self, "_gsc_live_endian", None)
+            report = analyze_gsc(gf, method, title_id=st.game.title_id if st else "",
+                                 game_version=st.game.version if st else "", game_endian=game_endian,
+                                 goldhen_ok=(st.goldhen if st else None), ps4debug_ok=(st.ps4debug if st else None),
+                                 deadops_ok=self._deadops_ok)
+            self.gsc_report = report
+            ok = not report.blocked and gf.kind != GscKind.SOURCE
+        else:
+            report = None
+            ok = bool(info and info.ok)
+        if ok:
             self.gsc_data, self.gsc_name = data, name
-            self.gsc_verdict.setText("Ready to inject: valid compiled T6 script")
-            self.gsc_verdict.setStyleSheet(f"color: {COLORS['ok']}; font-weight: 600;")
+            color = COLORS["ok"] if not (report and report.needs_override) else COLORS["warn"]
+            self.gsc_verdict.setText(f"Verdict: {report.verdict}" if report else "Ready to inject: valid compiled T6 script")
+            self.gsc_verdict.setStyleSheet(f"color: {color}; font-weight: 600;")
         else:
             self.gsc_data = b""
-            self.gsc_verdict.setText("Invalid compiled script")
+            self.gsc_verdict.setText(f"Verdict: {report.verdict}" if report else "Invalid compiled script")
             self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
-        h = info.header
-        lines = [f"{name}  ({origin})", info.summary()]
-        if h:
-            lines.append(f"cseg @0x{h.cseg_offset:X}  exports @0x{h.exports_offset:X}  imports @0x{h.imports_offset:X}"
-                         f"  strings fixups {h.stringtablefixup_count}")
-        lines += [f"problem: {p}" for p in info.problems]
-        lines.append("Byte order is checked against the game's own script at injection time.")
+        lines = [f"{name}  ({origin})"]
+        lines.append(report.summary() if report else (info.summary() if info else "not a compiled T6 script"))
         self.gsc_view.setPlainText("\n".join(lines))
         self._update_buttons()
 
     def on_gsc_load(self) -> None:
-        p = Path(self.gsc_path.text().strip()).expanduser()
+        text = self.gsc_path.text().strip()
+        if not text:
+            return
+        p = Path(text).expanduser()
         self.gsc_data = b""
-        try:
-            data = p.read_bytes()
-        except OSError as e:
-            self.gsc_verdict.setText(f"Cannot read file: {e}")
+        gf = self.gsc_collection.add(p)  # also refreshes hash/size/format
+        if gf.kind == "invalid":
+            self.gsc_verdict.setText(f"Cannot use file: {gf.error}")
+            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
+            self.gsc_view.setPlainText(gf.error)
+            self.gsc_report = None
+            self._refresh_gsc_table()
             self._update_buttons()
             return
-        if gscfmt.is_compiled(data):
-            self._show_gsc(data, p.name, "compiled")
-        elif gscfmt.looks_like_source(data):
+        if gf.kind == "compiled":
+            self._show_gsc(gf.data, p.name, "compiled", gf=gf)
+        else:  # source
             self.gsc_verdict.setText("GSC source: compile it first")
             self.gsc_verdict.setStyleSheet(f"color: {COLORS['warn']}; font-weight: 600;")
-            self.gsc_view.setPlainText(data[:4000].decode("utf-8", "replace"))
+            self.gsc_view.setPlainText(gf.source_preview)
+            self.gsc_report = analyze_gsc(gf, self._current_method(),
+                                          title_id=self.status.game.title_id if self.status else "",
+                                          goldhen_ok=(self.status.goldhen if self.status else None))
             if find_compiler(self.cfg.gsc.compiler):
                 self.on_gsc_compile()
-        else:
-            self.gsc_verdict.setText("Not a GSC script (no T6 magic, not source text)")
-            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
-            self.gsc_view.clear()
+        self._refresh_gsc_table()
         self._update_buttons()
 
     def on_gsc_compile(self) -> None:
         p = Path(self.gsc_path.text().strip()).expanduser()
         g = self.cfg.gsc
+        add_beacon = self.chk_beacon.isChecked()
 
         def job(progress):
+            compile_path = p
+            beacon = None
+            tmpdir_holder = []
+            if add_beacon:
+                beacon = make_beacon()
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                    spliced = splice_beacon(text, beacon, function="init")
+                except (OSError, ValueError) as e:
+                    progress(10, f"Could not add beacon ({e}); compiling without it")
+                    beacon = None
+                else:
+                    import tempfile
+                    tmpdir = tempfile.TemporaryDirectory(prefix="bo2ix-beacon-")
+                    tmpdir_holder.append(tmpdir)
+                    compile_path = Path(tmpdir.name) / p.name
+                    compile_path.write_text(spliced, encoding="utf-8")
+                    progress(10, f"Beacon {beacon.nonce} spliced into init()")
             progress(20, f"Compiling {p.name} with {g.compiler}")
-            r = compile_source(p, g.compiler, list(g.compiler_args))
+            r = compile_source(compile_path, g.compiler, list(g.compiler_args))
             progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
-            return r
+            return r, beacon
 
-        def done(r, err):
-            if r:
+        def done(res, err):
+            if res:
+                r, beacon = res
                 if r.log:
                     log.info(r.log)
-                self._show_gsc(r.data, p.stem + ".gsc", f"compiled from source -> {r.output_name}")
+                gf = self.gsc_collection.get(p)
+                self._show_gsc(r.data, p.stem + ".gsc", f"compiled from source -> {r.output_name}", gf=gf)
+                if beacon:
+                    self.gsc_beacon, self.gsc_beacon_name = beacon, self.gsc_name
+                    log.info("Execution beacon armed: %s (use 'Verify execution' after injecting)", beacon.nonce)
                 out = p.with_suffix(".gscbin")
                 try:
                     if not out.exists():
@@ -751,6 +916,23 @@ class MainWindow(QMainWindow):
         self._run("Compiling", job, done)
 
     def on_gsc_inject(self) -> None:
+        method = self._current_method()
+        if method == "deadops_sprx":
+            if QMessageBox.question(
+                    self, "Transfer to DeadOps",
+                    f"Upload {self.gsc_name} to the DeadOps plugin on the console?\n\n"
+                    "DeadOps is a separate, third-party GoldHEN plugin - this app does not build, ship, or "
+                    "verify its compatibility with your firmware. You must already have it installed and "
+                    "loaded.") != QMessageBox.Yes:
+                return
+            try:
+                config_mod.save(self.cfg)
+            except OSError:
+                pass
+            name, data, beacon = self.gsc_name, self.gsc_data, self.gsc_beacon if self.gsc_beacon_name == self.gsc_name else None
+            self._run("Transferring to DeadOps", self._deadops().transfer,
+                      lambda res, err: self._on_deadops_transferred(res, err, name, beacon), Path(self.gsc_path.text()), data)
+            return
         if QMessageBox.question(
                 self, "Inject GSC",
                 f"Replace '{self.gsc_target.text().strip()}' in the running game with {self.gsc_name}?\n\n"
@@ -763,6 +945,17 @@ class MainWindow(QMainWindow):
             pass
         self._run("Injecting GSC", self._gsc_injector().inject, self._on_injected, self.gsc_data, self.gsc_name)
 
+    def _on_deadops_transferred(self, result, err, name: str, beacon) -> None:
+        if err:
+            QMessageBox.critical(self, "Transfer failed", err)
+            self.history.add("deadops_transfer", name, False, err)
+            return
+        self.history.add("deadops_transfer", name, result.verified, result.detail, sha256=result.sha256)
+        if beacon is not None:
+            self.gsc_beacon, self.gsc_beacon_name = beacon, name
+        (QMessageBox.information if result.verified else QMessageBox.warning)(
+            self, "Transfer result", result.detail)
+
     def on_gsc_restore(self) -> None:
         self._run("Restoring GSC", self._gsc_injector().restore, self._on_injected)
 
@@ -772,6 +965,17 @@ class MainWindow(QMainWindow):
                                            "Compiled GSC (*.gscbin)")
         if p:
             self._run("Dumping script", self._gsc_injector().dump_original, self._on_injected, Path(p))
+
+    def on_gsc_verify_beacon(self) -> None:
+        if self.gsc_beacon is None:
+            QMessageBox.information(self, "Verify execution",
+                                    "No execution beacon has been compiled yet. Tick 'Add execution beacon' "
+                                    "before compiling a source script, then inject it.")
+            return
+        nonce = self.gsc_beacon.nonce
+        self._run("Verifying execution", self._gsc_injector().verify_beacon,
+                  lambda res, err: (QMessageBox.information if res and res[0] else QMessageBox.warning)(
+                      self, "Execution verification", res[1] if res else (err or "")), nonce)
 
     def on_reboot(self) -> None:
         if QMessageBox.warning(self, "Reboot PS4",

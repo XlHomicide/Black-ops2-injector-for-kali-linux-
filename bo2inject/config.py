@@ -58,6 +58,23 @@ class GscCfg:
 
 
 @dataclass
+class DeadOpsCfg:
+    """DeadOps (github.com/ItsJokerZz/DeadOps, MIT) is a third-party GoldHEN
+    plugin, not written or shipped by this project. It detours
+    DB_FindXAssetHeader to redirect BO2 script loading to files dropped under
+    its own folder, and can compile plain .gsc source for T6 on-console. None
+    of this is confirmed for FW 14.02 / GoldHEN 2.4b18.14 / BO2 1.11 by its
+    own documentation: you must obtain/build DeadOps.sprx yourself and load
+    it (GoldHEN plugin or NexusFramework); this app only automates the
+    documented file-drop + log-verification steps."""
+    root: str = "/data/DeadOps"
+    game_folder: str = "t6_mp"          # t6_mp (BO2 MP), t6_zm (BO2 Zombies), t6_sp (BO2 Campaign)
+    log_path: str = "/data/DeadOps/log.txt"
+    poll_seconds: float = 15.0
+    poll_interval: float = 1.0
+
+
+@dataclass
 class GameProfile:
     key: str
     name: str
@@ -80,6 +97,7 @@ class Config:
     goldhen: GoldHENCfg = field(default_factory=GoldHENCfg)
     ps4debug: PS4DebugCfg = field(default_factory=PS4DebugCfg)
     gsc: GscCfg = field(default_factory=GscCfg)
+    deadops: DeadOpsCfg = field(default_factory=DeadOpsCfg)
     games: dict[str, GameProfile] = field(default_factory=dict)
     known_issues: list[KnownIssue] = field(default_factory=list)
     payload_dir: str = "~/bo2-payloads"
@@ -124,6 +142,7 @@ def load(path: Path | None = None) -> Config:
     _fill(cfg.goldhen, data.get("goldhen"))
     _fill(cfg.ps4debug, data.get("ps4debug"))
     _fill(cfg.gsc, data.get("gsc"))
+    _fill(cfg.deadops, data.get("deadops"))
     cfg.payload_dir = data.get("paths", {}).get("payload_dir", cfg.payload_dir)
     for key, g in data.get("games", {}).items():
         cfg.games[key] = _fill(GameProfile(key=key, name=g.get("name", key)), g)
@@ -160,6 +179,7 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     lines += _table("goldhen", cfg.goldhen)
     lines += _table("ps4debug", cfg.ps4debug)
     lines += _table("gsc", cfg.gsc)
+    lines += _table("deadops", cfg.deadops)
     lines += ["[paths]", f"payload_dir = {_toml_val(cfg.payload_dir)}", ""]
     for key, g in cfg.games.items():
         lines += _table(f"games.{key}", g, skip=("key",))

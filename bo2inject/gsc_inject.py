@@ -42,6 +42,7 @@ from typing import Callable
 from . import config as config_mod
 from .formats import gsc
 from .game import GameState, detect_process
+from .gsc_scripts import find_beacon_nonce
 from .net.ps4debug import PROT_EXEC, PROT_READ, MapEntry, PS4Debug, PS4DebugError
 
 log = logging.getLogger(__name__)
@@ -399,6 +400,41 @@ class GscInjector:
         self.history.add("restore_gsc", "", True, msg)
         progress(100, msg)
         return msg
+
+    def verify_beacon(self, nonce: str, progress: Progress) -> tuple[bool, str]:
+        """Search the running game's memory for a joined beacon marker
+        (see gsc_scripts.make_beacon). A hit is strong evidence the VM
+        executed the spliced line; a miss is reported as "not observed",
+        since whether the PS4 port keeps script strings as plain
+        NUL-terminated ASCII in a readable region is not documented."""
+        needle = f"BO2IX".encode()
+        try:
+            with self._dbg() as d:
+                game = self._game(d)
+                maps = d.process_maps(game.pid)
+                regions = self._regions(maps)
+                progress(5, f"Searching {len(regions)} regions for beacon marker (nonce {nonce})")
+                hits = self._scan(d, game.pid, regions, [needle], 1, progress, 5, 95, "Beacon scan")[needle]
+                for addr in hits:
+                    try:
+                        blob = d.read_memory(game.pid, addr, 128)
+                    except PS4DebugError:
+                        continue
+                    found_nonce = find_beacon_nonce(blob)
+                    if found_nonce == nonce:
+                        msg = f"VERIFIED: beacon {nonce} found in game memory at {addr:#x} - the script executed"
+                        progress(100, msg)
+                        self.history.add("verify_beacon", "", True, msg, game.title_id)
+                        return True, msg
+        except PS4DebugError as e:
+            raise GscInjectError(f"ps4debug: {e}") from e
+        msg = (f"Beacon {nonce} not observed in game memory. This does not prove the script did not run - it "
+               "proves only that this specific string could not be found in the regions searched (the "
+               "function that contains it may not have executed yet, or script strings may not be stored "
+               "as plain readable bytes on this build).")
+        progress(100, msg)
+        self.history.add("verify_beacon", "", False, msg)
+        return False, msg
 
     def dump_original(self, out: Path, progress: Progress) -> str:
         with self._dbg() as d:
