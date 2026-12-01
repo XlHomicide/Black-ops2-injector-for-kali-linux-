@@ -12,6 +12,8 @@ GUI actions call.
 """
 from __future__ import annotations
 
+import stat
+import sys
 import time
 from pathlib import Path
 
@@ -200,6 +202,72 @@ def test_gsc_compiler_browse_updates_cache_and_config(qapp, cfg, tmp_path):
         assert win._compiler_path == str(fake)
         assert win.cfg.gsc.compiler == str(fake)
         assert "Found" in win.gsc_compiler_lbl.text()
+    finally:
+        win.close()
+
+
+def test_gsc_offline_and_beacon_checkboxes_removed(qapp, cfg):
+    """These two confirmations were removed in favor of automatic behavior:
+    there is nothing left to tick before injecting, and the execution
+    beacon is always added when compiling source - see _build_gsc_tab()
+    and on_gsc_compile()."""
+    win = MainWindow(cfg)
+    try:
+        assert not hasattr(win, "chk_offline_gsc")
+        assert not hasattr(win, "chk_beacon")
+    finally:
+        win.close()
+
+
+def _fake_gsc_tool(tmp_path) -> Path:
+    tool = tmp_path / "fake-gsc-tool"
+    tool.write_text(f"""#!{sys.executable}
+import sys, pathlib
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from sim_console import build_t6
+src = pathlib.Path(sys.argv[-1])
+out = pathlib.Path("compiled"); out.mkdir(parents=True)
+(out / (src.stem + ".gscbin")).write_bytes(build_t6(seed=7))
+""")
+    tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+    return tool
+
+
+def test_gsc_inject_enabled_without_ticking_anything(qapp, cfg, sim, tmp_path):
+    """Injecting a valid compiled script into a running game must not
+    require any checkbox to be ticked first."""
+    win = MainWindow(cfg)
+    try:
+        win.ip.setText("127.0.0.1")
+        win.on_connect()
+        pump(qapp, win, lambda: not win.busy)
+        f = tmp_path / "_clientids.gsc"
+        f.write_bytes(build_t6(seed=6))
+        win.gsc_collection.add(f)
+        win._refresh_gsc_table()
+        win._select_gsc_row(f)
+        assert win.gsc_data, "a valid compiled script should load without any confirmation"
+        assert win.btn_gsc_inject.isEnabled()
+    finally:
+        win.close()
+
+
+def test_gsc_compile_always_adds_beacon(qapp, cfg, tmp_path, monkeypatch):
+    """Compiling a source script must always splice and arm an execution
+    beacon - there is no longer an opt-in checkbox for it."""
+    win = MainWindow(cfg)
+    try:
+        tool = _fake_gsc_tool(tmp_path)
+        win.gsc_compiler_path.setText(str(tool))
+        win._on_compiler_path_changed()
+        src = tmp_path / "menu.gsc"
+        src.write_text("init()\n{\n\tlevel thread onPlayerConnect();\n}\n")
+        win.gsc_path.setText(str(src))
+        win.on_gsc_compile()
+        pump(qapp, win, lambda: not win.busy)
+        assert win.gsc_data, "compile should have produced usable compiled bytes"
+        assert win.gsc_beacon is not None, "a beacon must be armed automatically, with no checkbox to tick"
+        assert win.gsc_beacon_name == win.gsc_name
     finally:
         win.close()
 

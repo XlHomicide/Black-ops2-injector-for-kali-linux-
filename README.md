@@ -156,8 +156,8 @@ once and caches the result, so the GSC tab's status line updates immediately whe
    `80 47 53 43 0D 0A 00 06`; the header is parsed and checked).
 3. **Replace asset** defaults to `maps/mp/gametypes/_clientids.gsc`, the conventional BO2 MP target.
    Your script replaces it, so it must define the functions the game calls on it: `init()`.
-4. Tick the offline box and click **Inject GSC**. Then start a private match or custom game. The
-   script runs when the match loads it.
+4. Click **Inject GSC**. Then start a private match or custom game. The script runs when the match
+   loads it.
 5. **Restore original** puts the game's original pointer back (verified by reading it back).
    **Dump current…** saves the buffer the asset currently points to. Use it to back up the game's
    own script, or to inspect it with `gsc-tool -m decomp`.
@@ -211,8 +211,8 @@ PRX tab, or via NexusFramework), select **DeadOps SPRX loader** as the transfer 
 
 ### Execution beacon (either method)
 
-Tick **Add execution beacon when compiling** before compiling a *source* script. It splices one
-line into `init()`:
+Compiling a **source** script always splices an execution beacon in automatically - there is
+nothing to tick. It adds one line into `init()`:
 ```
 level.bo2ix_beacon = "BO2IX" + getTime() + "_<16-hex-nonce>";
 ```

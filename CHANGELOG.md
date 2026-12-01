@@ -3,6 +3,16 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## GSC tab: removed manual confirmation checkboxes
+
+- Removed the **"I will only use this offline / in private local matches"** checkbox from the GSC
+  tab and the **"Add execution beacon when compiling"** checkbox. Injecting a compatible script no
+  longer requires ticking anything first, and an execution beacon is now spliced into `init()`
+  automatically every time a source script is compiled, so **Verify execution** is always ready to
+  use after injecting. (The equivalent offline-use checkbox on the PRX/mod-menu tab is unchanged.)
+- 3 new tests confirming the checkboxes are gone, that Inject is enabled without ticking anything,
+  and that the beacon is armed automatically on every source compile (73 tests total).
+
 ## Code review, reliability and GUI improvements
 
 A full read-through of the existing codebase (GUI, backend, networking, config, tests) to find

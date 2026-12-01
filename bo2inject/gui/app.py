@@ -414,14 +414,12 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         note.setObjectName("muted")
         lay.addWidget(note)
-        self.chk_offline_gsc = QCheckBox("I will only use this offline / in private local matches")
-        self.chk_offline_gsc.toggled.connect(self._update_buttons)
-        lay.addWidget(self.chk_offline_gsc)
-        self.chk_beacon = QCheckBox("Add execution beacon when compiling (source files only, for verification)")
-        self.chk_beacon.setToolTip("Splices a line into init() that builds a unique runtime string. After "
-                                   "injecting, use 'Verify execution' to search the game's memory for it - a "
-                                   "hit is strong evidence the script actually ran.")
-        lay.addWidget(self.chk_beacon)
+        beacon_note = QLabel("Offline/local use only (see the top of this README/app). An execution beacon "
+                             "is spliced into init() automatically whenever a source script is compiled, so "
+                             "'Verify execution' is ready to use after injecting without any extra steps.")
+        beacon_note.setWordWrap(True)
+        beacon_note.setObjectName("muted")
+        lay.addWidget(beacon_note)
         row = QHBoxLayout()
         self.btn_gsc_compile = QPushButton("Compile")
         self.btn_gsc_compile.clicked.connect(self.on_gsc_compile)
@@ -557,13 +555,12 @@ class MainWindow(QMainWindow):
         self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
         if method == "deadops_sprx":
             self.btn_gsc_inject.setText("Transfer to DeadOps")
-            self.btn_gsc_inject.setEnabled(idle and connected and gsc_ready and self.chk_offline_gsc.isChecked())
+            self.btn_gsc_inject.setEnabled(idle and connected and gsc_ready)
             self.btn_gsc_restore.setEnabled(False)
             self.btn_gsc_dump.setEnabled(False)
         else:
             self.btn_gsc_inject.setText("Inject GSC")
-            self.btn_gsc_inject.setEnabled(idle and dbg and game_up and gsc_ready and
-                                           self.chk_offline_gsc.isChecked())
+            self.btn_gsc_inject.setEnabled(idle and dbg and game_up and gsc_ready)
             self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
             self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
         self.btn_gsc_verify_exec.setEnabled(idle and dbg and game_up and self.gsc_beacon is not None)
@@ -950,32 +947,30 @@ class MainWindow(QMainWindow):
     def on_gsc_compile(self) -> None:
         p = Path(self.gsc_path.text().strip()).expanduser()
         g = self.cfg.gsc
-        add_beacon = self.chk_beacon.isChecked()
 
         def job(progress):
-            compile_path = p
-            beacon = None
-            if add_beacon:
-                beacon = make_beacon()
-                try:
-                    text = p.read_text(encoding="utf-8", errors="replace")
-                    spliced = splice_beacon(text, beacon, function="init")
-                except (OSError, ValueError) as e:
-                    progress(10, f"Could not add beacon ({e}); compiling without it")
-                    beacon = None
-                else:
-                    with tempfile.TemporaryDirectory(prefix="bo2ix-beacon-") as tmpdir:
-                        compile_path = Path(tmpdir) / p.name
-                        compile_path.write_text(spliced, encoding="utf-8")
-                        progress(10, f"Beacon {beacon.nonce} spliced into init()")
-                        progress(20, f"Compiling {p.name} with {g.compiler}")
-                        r = compile_source(compile_path, g.compiler, list(g.compiler_args))
-                        progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
-                        return r, beacon
-            progress(20, f"Compiling {p.name} with {g.compiler}")
-            r = compile_source(compile_path, g.compiler, list(g.compiler_args))
-            progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
-            return r, beacon
+            # An execution beacon is always spliced into source compiles, so
+            # "Verify execution" is ready to use after every inject without
+            # any extra step.
+            beacon = make_beacon()
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                spliced = splice_beacon(text, beacon, function="init")
+            except (OSError, ValueError) as e:
+                progress(10, f"Could not add beacon ({e}); compiling without it")
+                beacon = None
+                progress(20, f"Compiling {p.name} with {g.compiler}")
+                r = compile_source(p, g.compiler, list(g.compiler_args))
+                progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
+                return r, beacon
+            with tempfile.TemporaryDirectory(prefix="bo2ix-beacon-") as tmpdir:
+                compile_path = Path(tmpdir) / p.name
+                compile_path.write_text(spliced, encoding="utf-8")
+                progress(10, f"Beacon {beacon.nonce} spliced into init()")
+                progress(20, f"Compiling {p.name} with {g.compiler}")
+                r = compile_source(compile_path, g.compiler, list(g.compiler_args))
+                progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
+                return r, beacon
 
         def done(res, err):
             if res:
