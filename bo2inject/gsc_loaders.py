@@ -88,7 +88,7 @@ class DeadOpsTransfer:
         i.e. you normally need to be loading into a match."""
         remote = self._remote_path(local.name)
         digest = hashlib.sha256(data).hexdigest()
-        progress(5, f"Checking for /data/DeadOps on the console")
+        progress(5, "Checking for /data/DeadOps on the console")
         try:
             with self._ftp() as f:
                 if not f.is_dir(self.d.root):

@@ -407,7 +407,7 @@ class GscInjector:
         executed the spliced line; a miss is reported as "not observed",
         since whether the PS4 port keeps script strings as plain
         NUL-terminated ASCII in a readable region is not documented."""
-        needle = f"BO2IX".encode()
+        needle = b"BO2IX"
         try:
             with self._dbg() as d:
                 game = self._game(d)

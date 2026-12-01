@@ -231,9 +231,9 @@ class Injector:
             raise InjectError(str(e)) from e
         finally:
             ftp.close()
-        msg = (f"Installed and verified on disk. GoldHEN loads plugins when the game starts: "
-               f"close Black Ops II on the PS4 and launch it again, then press 'Verify loaded'. "
-               f"(Make sure 'Enable plugins' is on in the GoldHEN Plugins menu.)")
+        msg = ("Installed and verified on disk. GoldHEN loads plugins when the game starts: "
+               "close Black Ops II on the PS4 and launch it again, then press 'Verify loaded'. "
+               "(Make sure 'Enable plugins' is on in the GoldHEN Plugins menu.)")
         self.history.add("install_plugin", local.name, True, f"{remote} in [{title_id}]", title_id, digest)
         progress(100, msg)
         return msg
