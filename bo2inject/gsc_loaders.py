@@ -25,6 +25,7 @@ is currently loaded into Black Ops II.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import posixpath
 import time
@@ -86,7 +87,6 @@ class DeadOpsTransfer:
         source) happens the next time the game requests that script path -
         i.e. you normally need to be loading into a match."""
         remote = self._remote_path(local.name)
-        import hashlib
         digest = hashlib.sha256(data).hexdigest()
         progress(5, f"Checking for /data/DeadOps on the console")
         try:

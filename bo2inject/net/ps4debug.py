@@ -53,10 +53,12 @@ PROC_LIST_ENTRY_SIZE = 36  # char name[32]; i32 pid
 PROC_MAP_ENTRY_SIZE = 58  # char name[32]; u64 start; u64 end; u64 offset; u16 prot
 PROC_INFO_SIZE = 188  # i32 pid; name[40]; path[64]; titleid[16]; contentid[64]
 
-# Upper bounds that keep a corrupt/hostile reply from making us allocate GBs.
+# Upper bounds that keep a corrupt/hostile reply (or a caller bug) from
+# making us allocate GBs or hang on a single read/write.
 MAX_LIST_ENTRIES = 4096
 MAX_MAP_ENTRIES = 65536
 MAX_VERSION_LEN = 256
+MAX_RW_LENGTH = 128 * 1024 * 1024  # a single PROC_READ/WRITE/ALLOC request
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 
@@ -242,11 +244,15 @@ class PS4Debug:
         return out
 
     def read_memory(self, pid: int, address: int, length: int) -> bytes:
+        if not 0 < length <= MAX_RW_LENGTH:
+            raise PS4DebugError(f"refusing PROC_READ of {length} bytes (limit {MAX_RW_LENGTH})")
         self._send_cmd(CMD_PROC_READ, struct.pack("<iQI", pid, address, length))
         self._check_status("PROC_READ")
         return self._recv_exact(length)
 
     def write_memory(self, pid: int, address: int, data: bytes) -> None:
+        if not 0 < len(data) <= MAX_RW_LENGTH:
+            raise PS4DebugError(f"refusing PROC_WRITE of {len(data)} bytes (limit {MAX_RW_LENGTH})")
         self._send_cmd(CMD_PROC_WRITE, struct.pack("<iQI", pid, address, len(data)))
         self._check_status("PROC_WRITE (header)")
         self._sendall(data)
@@ -256,6 +262,8 @@ class PS4Debug:
         """CMD_PROC_ALLOC. Upstream client documents the memory as RWX.
         The server does not report failures (it always sends CMD_SUCCESS),
         so a zero address is treated as failure and callers must verify."""
+        if not 0 < length <= MAX_RW_LENGTH:
+            raise PS4DebugError(f"refusing PROC_ALLOC of {length} bytes (limit {MAX_RW_LENGTH})")
         self._send_cmd(CMD_PROC_ALLOC, struct.pack("<iI", pid, length))
         self._check_status("PROC_ALLOC")
         (addr,) = struct.unpack("<Q", self._recv_exact(8))

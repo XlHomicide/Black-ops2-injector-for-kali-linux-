@@ -145,7 +145,9 @@ method can be added later without touching either.
 **Requirements:** GoldHEN, plus ps4debug loaded through the app. The "payload" that does the work
 on the console is ps4debug, sent over GoldHEN's BinLoader. For source files you also need the
 [gsc-tool](https://github.com/xensik/gsc-tool) compiler on your PATH. Build it from source on Linux
-(`premake5 gmake && make`) and set `[gsc] compiler` in the config if it isn't on PATH.
+(`premake5 gmake && make`). If it isn't on PATH, set its path directly in the **Compiler** field on
+the GSC tab (or **Browse…** to it) - no need to edit the config file by hand. The app resolves it
+once and caches the result, so the GSC tab's status line updates immediately when you change it.
 
 1. Load ps4debug and start BO2. Go to the **main menu or a pre-game lobby** (a multiplayer fastfile
    must be loaded so the script asset is in memory).
@@ -311,15 +313,19 @@ verified workflow in `injector.py`.
 
 ```bash
 ./install.sh --dev
-.venv/bin/python -m pytest -q          # 51 tests against the simulated console
+.venv/bin/python -m pytest -q          # 70 tests against the simulated console (incl. GUI tests)
 .venv/bin/python tests/sim_console.py --dbg   # run a fake PS4 on localhost for UI work
 ```
+
+Verified-working dependency versions (resolved by `./install.sh`/pip at the time of the last
+dependency review, within the existing `>=` floors in `requirements*.txt` - not blindly bumped,
+just confirmed against the full test suite): PySide6 6.12.1, pytest 9.2.0, pyftpdlib 2.2.0.
 
 ```
 ps4-bo2-injector/
 ├── bo2inject/
 │   ├── __main__.py        entry point (GUI + status/analyze CLI)
-│   ├── config.py          TOML config load/save
+│   ├── config.py          TOML config load/save, with type-checked field assignment
 │   ├── compat.py          payload compatibility checker + manifests
 │   ├── game.py            Title ID / version / process detection
 │   ├── injector.py        verified workflows (probe, ps4debug, plugin, ELF, reboot)
@@ -333,11 +339,12 @@ ps4-bo2-injector/
 │   ├── formats/binfmt.py  PS4 ELF/SELF, PS3 SELF/ELF, T6 GSC identification
 │   ├── formats/sfo.py     PARAM.SFO reader/writer
 │   ├── net/goldhen.py     GoldHEN FTP, BinLoader, plugins.ini editor
-│   ├── net/ps4debug.py    ps4debug protocol client
-│   └── gui/               PySide6 window + dark theme
+│   ├── net/ps4debug.py    ps4debug protocol client (bounded read/write/alloc sizes)
+│   └── gui/               PySide6 window + dark theme (resizable GSC panel, status bar)
 ├── config/config.toml     default configuration
-├── tests/                 simulated console + test suite (test_gsc.py, test_gsc_scripts.py, test_injector.py)
+├── tests/                 simulated console + test suite, including test_gui.py (offscreen Qt)
 ├── install.sh / run.sh
+├── CHANGELOG.md           dated list of changes, newest first
 └── requirements*.txt
 ```
 
@@ -346,6 +353,8 @@ Sources: GoldHEN README and plugin repository (github.com/GoldHEN); ps4debug pro
 2.4b18.14 / FW 14.02 and the Iron Galaxy BO2 port; gsc-tool (github.com/xensik/gsc-tool);
 SPOMEN (github.com/aban-waleed/SPOMEN) and DeadOps (github.com/ItsJokerZz/DeadOps) source, read
 directly to determine the actual script-asset layout and loader mechanisms described above.
+
+See [CHANGELOG.md](CHANGELOG.md) for the dated history of fixes and improvements.
 
 ## License
 

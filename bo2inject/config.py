@@ -5,10 +5,13 @@ bundled config/config.toml. Saving always writes the user file.
 """
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUNDLED_CONFIG = PROJECT_ROOT / "config" / "config.toml"
@@ -113,12 +116,41 @@ class Config:
 
 
 def _fill(dc, data: dict):
+    """Copy fields from a parsed TOML table onto a config dataclass.
+
+    Coerces int->float where the field expects a float (TOML has no
+    distinct "float literal with no fraction" requirement so `poll_interval
+    = 10` is valid TOML but parses as int). Any other type mismatch (e.g. a
+    string where a number or bool is expected) is rejected and logged
+    instead of being silently stored and breaking later arithmetic/ports -
+    the field keeps its default.
+    """
     for k, v in (data or {}).items():
-        if hasattr(dc, k):
-            cur = getattr(dc, k)
-            if isinstance(cur, float) and isinstance(v, int):
+        if not hasattr(dc, k):
+            continue
+        cur = getattr(dc, k)
+        if isinstance(cur, bool):
+            if not isinstance(v, bool):
+                log.warning("config: %s.%s expects true/false, got %r; keeping default", type(dc).__name__, k, v)
+                continue
+        elif isinstance(cur, float):
+            if isinstance(v, int):
                 v = float(v)
-            setattr(dc, k, v)
+            elif not isinstance(v, float):
+                log.warning("config: %s.%s expects a number, got %r; keeping default", type(dc).__name__, k, v)
+                continue
+        elif isinstance(cur, int):
+            if not isinstance(v, int):
+                log.warning("config: %s.%s expects an integer, got %r; keeping default", type(dc).__name__, k, v)
+                continue
+        elif isinstance(cur, list):
+            if not isinstance(v, list):
+                log.warning("config: %s.%s expects a list, got %r; keeping default", type(dc).__name__, k, v)
+                continue
+        elif isinstance(cur, str) and not isinstance(v, str):
+            log.warning("config: %s.%s expects a string, got %r; keeping default", type(dc).__name__, k, v)
+            continue
+        setattr(dc, k, v)
     return dc
 
 
@@ -160,7 +192,8 @@ def _toml_val(v) -> str:
         return repr(v)
     if isinstance(v, list):
         return "[" + ", ".join(_toml_val(x) for x in v) + "]"
-    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    s = (str(v).replace("\\", "\\\\").replace('"', '\\"')
+         .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
     return f'"{s}"'
 
 

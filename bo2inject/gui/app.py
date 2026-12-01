@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import logging
 import sys
+import tempfile
 import threading
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
@@ -115,8 +117,10 @@ class MainWindow(QMainWindow):
         self.gsc_beacon_name = ""
         self._deadops_ok: bool | None = None   # None = not checked yet
         self._gsc_live_endian: str | None = None
+        self._compiler_path: str | None = None  # cached find_compiler() result; see _refresh_compiler_status
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
+        self.setMinimumSize(880, 620)  # keeps the layout usable on smaller/laptop screens
         self.resize(1180, 820)
         self._build()
         self._hook_logging()
@@ -315,9 +319,23 @@ class MainWindow(QMainWindow):
         quit_act.triggered.connect(self.close)
         self.addAction(quit_act)
 
+        refresh_act = QAction("Refresh", self)
+        refresh_act.setShortcut("F5")
+        refresh_act.triggered.connect(self.on_connect)
+        self.addAction(refresh_act)
+
+        status = self.statusBar()
+        status.showMessage(f"Config: {self.cfg.source}")
+
     def _build_gsc_tab(self) -> QWidget:
         w = QGroupBox("GSC script (Black Ops II / T6)")
-        lay = QVBoxLayout(w)
+        outer_lay = QVBoxLayout(w)
+        gsc_split = QSplitter(Qt.Vertical)
+        outer_lay.addWidget(gsc_split, 1)
+
+        top = QWidget()
+        lay = QVBoxLayout(top)
+        lay.setContentsMargins(0, 0, 0, 0)
 
         row = QHBoxLayout()
         self.btn_gsc_add = QPushButton("Add files…")
@@ -336,9 +354,14 @@ class MainWindow(QMainWindow):
         self.gsc_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.gsc_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.gsc_table.setSelectionMode(QTableWidget.SingleSelection)
-        self.gsc_table.setMaximumHeight(140)
+        self.gsc_table.setMinimumHeight(90)
         self.gsc_table.itemSelectionChanged.connect(self.on_gsc_table_selected)
-        lay.addWidget(self.gsc_table)
+        lay.addWidget(self.gsc_table, 1)
+        gsc_split.addWidget(top)
+
+        bottom = QWidget()
+        lay = QVBoxLayout(bottom)
+        lay.setContentsMargins(0, 0, 0, 0)
 
         # hidden path field: tracks the currently-selected file; still used
         # by on_gsc_load/compile/inject exactly as before multi-select existed
@@ -359,14 +382,22 @@ class MainWindow(QMainWindow):
                                    "cannot confirm DeadOps itself is compatible with your firmware.")
         self.gsc_method.currentIndexChanged.connect(self.on_gsc_method_changed)
         form.addRow("Transfer method", self.gsc_method)
-        exe = find_compiler(self.cfg.gsc.compiler)
-        self.gsc_compiler_lbl = QLabel(f"{exe}  ({' '.join(self.cfg.gsc.compiler_args)})" if exe else
-                                       f"'{self.cfg.gsc.compiler}' not found - source files can't be compiled "
-                                       "(install xensik/gsc-tool or select a compiled script)")
+        comp_row = QHBoxLayout()
+        self.gsc_compiler_path = QLineEdit(self.cfg.gsc.compiler)
+        self.gsc_compiler_path.setToolTip("Command or path for xensik/gsc-tool, used to compile .gsc SOURCE "
+                                          "files. Already-compiled scripts don't need this.")
+        self.gsc_compiler_path.editingFinished.connect(self._on_compiler_path_changed)
+        comp_btn = QPushButton("Browse…")
+        comp_btn.clicked.connect(self.on_browse_compiler)
+        comp_row.addWidget(self.gsc_compiler_path, 1)
+        comp_row.addWidget(comp_btn)
+        form.addRow("Compiler", comp_row)
+        self.gsc_compiler_lbl = QLabel()
         self.gsc_compiler_lbl.setObjectName("muted")
         self.gsc_compiler_lbl.setWordWrap(True)
-        form.addRow("Compiler", self.gsc_compiler_lbl)
+        form.addRow("", self.gsc_compiler_lbl)
         lay.addLayout(form)
+        self._refresh_compiler_status()
         self.gsc_verdict = QLabel("No script selected")
         self.gsc_verdict.setObjectName("verdict")
         lay.addWidget(self.gsc_verdict)
@@ -410,6 +441,8 @@ class MainWindow(QMainWindow):
                  self.btn_gsc_verify_exec, self.btn_cancel):
             row.addWidget(x)
         lay.addLayout(row)
+        gsc_split.addWidget(bottom)
+        gsc_split.setSizes([160, 480])  # user-resizable; this is only the initial split
         return w
 
     # ------------------------------------------------------------ logging --
@@ -422,7 +455,6 @@ class MainWindow(QMainWindow):
     @Slot(str, int)
     def _append_log(self, text: str, level: int) -> None:
         color = COLORS["bad"] if level >= logging.ERROR else COLORS["warn"] if level >= logging.WARNING else COLORS["text"]
-        from datetime import datetime
         ts = datetime.now().strftime("%H:%M:%S")
         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.console.appendHtml(f'<span style="color:{COLORS["muted"]}">{ts}</span> '
@@ -442,6 +474,15 @@ class MainWindow(QMainWindow):
                 self.hist.setItem(r, c, it)
 
     # ------------------------------------------------------------ helpers --
+    def _save_config(self) -> None:
+        """Persist the current config to disk. Never raises: a config save
+        failure (read-only filesystem, permissions, disk full) must not
+        crash the GUI or abort whatever action triggered it."""
+        try:
+            config_mod.save(self.cfg)
+        except OSError as e:
+            log.warning("could not save config: %s", e)
+
     def _injector(self) -> Injector:
         self.cfg.console.host = self.ip.text().strip()
         self.cfg.ps4debug.payload_path = self.dbg_path.text().strip()
@@ -512,7 +553,7 @@ class MainWindow(QMainWindow):
         method = self.gsc_method.currentData() if hasattr(self, "gsc_method") else "ps4debug_patch"
         gsc_ready = bool(self.gsc_data) and not (self.gsc_report and self.gsc_report.blocked)
         self.btn_gsc_compile.setEnabled(idle and bool(src) and not self.gsc_data and
-                                        find_compiler(self.cfg.gsc.compiler) is not None)
+                                        self._compiler_path is not None)
         self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
         if method == "deadops_sprx":
             self.btn_gsc_inject.setText("Transfer to DeadOps")
@@ -534,10 +575,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "PS4 IP", "Enter the PS4's IP address first.")
             return
         inj = self._injector()
-        try:
-            config_mod.save(self.cfg)
-        except OSError as e:
-            log.warning("could not save config: %s", e)
+        self._save_config()
         log.info("Connecting to %s …", self.cfg.console.host)
         self._run("Checking console", inj.probe, self._on_status)
 
@@ -647,7 +685,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "ps4debug", "Select a ps4debug(-NG) payload built for your firmware.")
             return
         inj = self._injector()
-        config_mod.save(self.cfg)
+        self._save_config()
         self._run("Loading ps4debug", inj.load_ps4debug, lambda r, e: self.on_connect() if not e else None, p)
 
     def on_inject(self) -> None:
@@ -732,6 +770,30 @@ class MainWindow(QMainWindow):
         inj = self._injector()
         return DeadOpsTransfer(self.cfg, inj._ftp)
 
+    def _refresh_compiler_status(self) -> None:
+        """Resolve the configured compiler once and cache it, instead of
+        calling find_compiler() (a PATH/filesystem lookup) on every
+        _update_buttons() tick."""
+        self._compiler_path = find_compiler(self.cfg.gsc.compiler)
+        if self._compiler_path:
+            self.gsc_compiler_lbl.setText(f"Found: {self._compiler_path}  ({' '.join(self.cfg.gsc.compiler_args)})")
+        else:
+            self.gsc_compiler_lbl.setText(
+                f"'{self.cfg.gsc.compiler}' not found - source files can't be compiled "
+                "(install xensik/gsc-tool, or Browse to it, or select an already-compiled script)")
+
+    def _on_compiler_path_changed(self) -> None:
+        self.cfg.gsc.compiler = self.gsc_compiler_path.text().strip() or self.cfg.gsc.compiler
+        self._refresh_compiler_status()
+        self._save_config()
+        self._update_buttons()
+
+    def on_browse_compiler(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "Select gsc-tool executable", str(Path.home()))
+        if p:
+            self.gsc_compiler_path.setText(p)
+            self._on_compiler_path_changed()
+
     # -- file list -----------------------------------------------------
     def on_gsc_browse(self) -> None:
         d = str(Path(self.cfg.payload_dir).expanduser())
@@ -762,21 +824,41 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _refresh_gsc_table(self) -> None:
-        self.gsc_table.setRowCount(0)
-        for gf in self.gsc_collection.all():
-            r = self.gsc_table.rowCount()
-            self.gsc_table.insertRow(r)
-            name_item = QTableWidgetItem(gf.name)
-            name_item.setData(Qt.UserRole, str(gf.path.resolve()))
-            cells = [name_item, QTableWidgetItem(f"{gf.size:,} B"),
-                    QTableWidgetItem(gf.short_hash()), QTableWidgetItem(gf.format_label())]
-            if not gf.is_usable:
-                for c in cells:
-                    c.setForeground(QColor(COLORS["bad"]))
-            for c, item in enumerate(cells):
-                self.gsc_table.setItem(r, c, item)
+        """Rebuild the file table, preserving the current selection (rebuilding
+        the table always clears Qt's selection state). Signals are blocked for
+        the whole rebuild, including re-selecting the row, so this never
+        re-triggers on_gsc_table_selected()/on_gsc_load() - callers that
+        already know the file's data/report call this purely to refresh what
+        is displayed."""
+        selected = self.gsc_path.text().strip()
+        self.gsc_table.blockSignals(True)
+        try:
+            self.gsc_table.setRowCount(0)
+            for gf in self.gsc_collection.all():
+                r = self.gsc_table.rowCount()
+                self.gsc_table.insertRow(r)
+                name_item = QTableWidgetItem(gf.name)
+                name_item.setData(Qt.UserRole, str(gf.path.resolve()))
+                cells = [name_item, QTableWidgetItem(f"{gf.size:,} B"),
+                        QTableWidgetItem(gf.short_hash()), QTableWidgetItem(gf.format_label())]
+                if not gf.is_usable:
+                    for c in cells:
+                        c.setForeground(QColor(COLORS["bad"]))
+                for c, item in enumerate(cells):
+                    self.gsc_table.setItem(r, c, item)
+            if selected:
+                target = str(Path(selected).resolve())
+                for r in range(self.gsc_table.rowCount()):
+                    if self.gsc_table.item(r, 0).data(Qt.UserRole) == target:
+                        self.gsc_table.selectRow(r)
+                        break
+        finally:
+            self.gsc_table.blockSignals(False)
 
     def _select_gsc_row(self, path: Path) -> None:
+        """Select a row by path. Unlike the restore-selection inside
+        _refresh_gsc_table, this is meant to fire itemSelectionChanged (e.g.
+        after adding new files, to load the one just added)."""
         target = str(path.resolve())
         for r in range(self.gsc_table.rowCount()):
             if self.gsc_table.item(r, 0).data(Qt.UserRole) == target:
@@ -806,6 +888,10 @@ class MainWindow(QMainWindow):
     def _current_method(self) -> str:
         return self.gsc_method.currentData() or "ps4debug_patch"
 
+    def _set_gsc_verdict(self, text: str, color_key: str) -> None:
+        self.gsc_verdict.setText(text)
+        self.gsc_verdict.setStyleSheet(f"color: {COLORS[color_key]}; font-weight: 600;")
+
     def _show_gsc(self, data: bytes, name: str, origin: str, gf=None) -> None:
         info = gscfmt.parse(data) if gscfmt.is_compiled(data) else None
         method = self._current_method()
@@ -823,13 +909,12 @@ class MainWindow(QMainWindow):
             ok = bool(info and info.ok)
         if ok:
             self.gsc_data, self.gsc_name = data, name
-            color = COLORS["ok"] if not (report and report.needs_override) else COLORS["warn"]
-            self.gsc_verdict.setText(f"Verdict: {report.verdict}" if report else "Ready to inject: valid compiled T6 script")
-            self.gsc_verdict.setStyleSheet(f"color: {color}; font-weight: 600;")
+            color = "ok" if not (report and report.needs_override) else "warn"
+            self._set_gsc_verdict(f"Verdict: {report.verdict}" if report else
+                                 "Ready to inject: valid compiled T6 script", color)
         else:
             self.gsc_data = b""
-            self.gsc_verdict.setText(f"Verdict: {report.verdict}" if report else "Invalid compiled script")
-            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
+            self._set_gsc_verdict(f"Verdict: {report.verdict}" if report else "Invalid compiled script", "bad")
         lines = [f"{name}  ({origin})"]
         lines.append(report.summary() if report else (info.summary() if info else "not a compiled T6 script"))
         self.gsc_view.setPlainText("\n".join(lines))
@@ -842,24 +927,22 @@ class MainWindow(QMainWindow):
         p = Path(text).expanduser()
         self.gsc_data = b""
         gf = self.gsc_collection.add(p)  # also refreshes hash/size/format
-        if gf.kind == "invalid":
-            self.gsc_verdict.setText(f"Cannot use file: {gf.error}")
-            self.gsc_verdict.setStyleSheet(f"color: {COLORS['bad']}; font-weight: 600;")
+        if gf.kind == GscKind.INVALID:
+            self._set_gsc_verdict(f"Cannot use file: {gf.error}", "bad")
             self.gsc_view.setPlainText(gf.error)
             self.gsc_report = None
             self._refresh_gsc_table()
             self._update_buttons()
             return
-        if gf.kind == "compiled":
+        if gf.kind == GscKind.COMPILED:
             self._show_gsc(gf.data, p.name, "compiled", gf=gf)
         else:  # source
-            self.gsc_verdict.setText("GSC source: compile it first")
-            self.gsc_verdict.setStyleSheet(f"color: {COLORS['warn']}; font-weight: 600;")
+            self._set_gsc_verdict("GSC source: compile it first", "warn")
             self.gsc_view.setPlainText(gf.source_preview)
             self.gsc_report = analyze_gsc(gf, self._current_method(),
                                           title_id=self.status.game.title_id if self.status else "",
                                           goldhen_ok=(self.status.goldhen if self.status else None))
-            if find_compiler(self.cfg.gsc.compiler):
+            if self._compiler_path:
                 self.on_gsc_compile()
         self._refresh_gsc_table()
         self._update_buttons()
@@ -872,7 +955,6 @@ class MainWindow(QMainWindow):
         def job(progress):
             compile_path = p
             beacon = None
-            tmpdir_holder = []
             if add_beacon:
                 beacon = make_beacon()
                 try:
@@ -882,12 +964,14 @@ class MainWindow(QMainWindow):
                     progress(10, f"Could not add beacon ({e}); compiling without it")
                     beacon = None
                 else:
-                    import tempfile
-                    tmpdir = tempfile.TemporaryDirectory(prefix="bo2ix-beacon-")
-                    tmpdir_holder.append(tmpdir)
-                    compile_path = Path(tmpdir.name) / p.name
-                    compile_path.write_text(spliced, encoding="utf-8")
-                    progress(10, f"Beacon {beacon.nonce} spliced into init()")
+                    with tempfile.TemporaryDirectory(prefix="bo2ix-beacon-") as tmpdir:
+                        compile_path = Path(tmpdir) / p.name
+                        compile_path.write_text(spliced, encoding="utf-8")
+                        progress(10, f"Beacon {beacon.nonce} spliced into init()")
+                        progress(20, f"Compiling {p.name} with {g.compiler}")
+                        r = compile_source(compile_path, g.compiler, list(g.compiler_args))
+                        progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
+                        return r, beacon
             progress(20, f"Compiling {p.name} with {g.compiler}")
             r = compile_source(compile_path, g.compiler, list(g.compiler_args))
             progress(100, f"Compiled {p.name} -> {r.output_name} ({len(r.data):,} bytes)")
@@ -925,10 +1009,7 @@ class MainWindow(QMainWindow):
                     "verify its compatibility with your firmware. You must already have it installed and "
                     "loaded.") != QMessageBox.Yes:
                 return
-            try:
-                config_mod.save(self.cfg)
-            except OSError:
-                pass
+            self._save_config()
             name, data, beacon = self.gsc_name, self.gsc_data, self.gsc_beacon if self.gsc_beacon_name == self.gsc_name else None
             self._run("Transferring to DeadOps", self._deadops().transfer,
                       lambda res, err: self._on_deadops_transferred(res, err, name, beacon), Path(self.gsc_path.text()), data)
@@ -939,10 +1020,7 @@ class MainWindow(QMainWindow):
                 "Do this from the main menu or pre-game lobby. If the script is broken the game may "
                 "crash when the match loads.") != QMessageBox.Yes:
             return
-        try:
-            config_mod.save(self.cfg)
-        except OSError:
-            pass
+        self._save_config()
         self._run("Injecting GSC", self._gsc_injector().inject, self._on_injected, self.gsc_data, self.gsc_name)
 
     def _on_deadops_transferred(self, result, err, name: str, beacon) -> None:
