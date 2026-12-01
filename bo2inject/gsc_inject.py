@@ -1,0 +1,411 @@
+"""GSC injection into the running Black Ops II process via ps4debug.
+
+The approach is the one the BO2 modding scene uses on other platforms:
+replace the compiled buffer of a script asset the game loads anyway
+(by default maps/mp/gametypes/_clientids.gsc) with your own compiled
+script, while you are in the menu/lobby, so it runs when the next match
+loads. Your script must therefore provide the entry points the replaced
+script had (for _clientids: `init()`).
+
+There are no published, verified memory addresses for the PS4 port, so
+NOTHING here is hard-coded. The asset is found at runtime and every
+assumption is checked against live memory before anything is written:
+
+  1. read the game's readable memory regions (client-side; ps4debug's own
+     CMD_PROC_SCAN has upstream bugs, see README) and find the asset NAME
+     string, e.g. "maps/mp/gametypes/_clientids.gsc\\0"
+  2. find 8-byte-aligned pointers to that string: candidate asset headers
+     (ScriptParseTree: name pointer, length, buffer pointer)
+  3. a candidate is accepted only if, within the next 64 bytes, there is a
+     pointer to memory starting with the T6 GSC magic AND a 32-bit length
+     for which that buffer's header is fully valid. This yields the struct
+     layout from live data instead of from a guess.
+  4. the game's own script tells us the byte order the port uses; the
+     uploaded script must have the same byte order.
+  5. inject: allocate memory in the game (CMD_PROC_ALLOC), write the script,
+     read it back and compare SHA-256, then rewrite length+pointer in ONE
+     write, read the struct back and re-validate it.
+  6. restore: write the original struct bytes back and verify.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import struct
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import config as config_mod
+from .formats import gsc
+from .game import GameState, detect_process
+from .net.ps4debug import PROT_EXEC, PROT_READ, MapEntry, PS4Debug, PS4DebugError
+
+log = logging.getLogger(__name__)
+Progress = Callable[[int, str], None]
+MAX_SCRIPT = 16 * 1024 * 1024
+ALLOC_ALIGN = 0x4000  # PS4 page size
+
+
+class GscInjectError(Exception):
+    pass
+
+
+class Cancelled(GscInjectError):
+    pass
+
+
+@dataclass
+class ScriptAsset:
+    address: int
+    name: str
+    name_ptr: int
+    buffer: int
+    length: int
+    name_off: int
+    len_off: int
+    buf_off: int
+    header: gsc.GscInfo
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def span(self) -> tuple[int, int]:
+        lo = min(self.len_off, self.buf_off)
+        hi = max(self.len_off + 4, self.buf_off + 8)
+        return lo, hi
+
+    def describe(self) -> str:
+        return (f"{self.name} asset @ {self.address:#x} (layout name+{self.name_off} len+{self.len_off} "
+                f"buf+{self.buf_off}); buffer {self.buffer:#x}, {self.length:,} bytes, "
+                f"{self.header.endian}-endian")
+
+
+@dataclass
+class RestoreRecord:
+    pid: int
+    title_id: str
+    asset: int
+    span_off: int
+    original_hex: str
+    alloc_addr: int
+    alloc_size: int
+    script_name: str
+    script_sha256: str
+    time: str
+
+
+def _q(b: bytes, off: int) -> int:
+    return struct.unpack_from("<Q", b, off)[0]
+
+
+def _d(b: bytes, off: int) -> int:
+    return struct.unpack_from("<I", b, off)[0]
+
+
+class GscInjector:
+    def __init__(self, cfg: config_mod.Config, profile, dbg_factory: Callable[[], PS4Debug], history,
+                 cancel: threading.Event | None = None):
+        self.cfg = cfg
+        self.g = cfg.gsc
+        self.profile = profile
+        self._dbg = dbg_factory
+        self.history = history
+        self.cancel = cancel or threading.Event()
+        self.restore_file = config_mod.STATE_DIR / "gsc_restore.json"
+
+    # ------------------------------------------------------------ helpers --
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise Cancelled("cancelled by user")
+
+    def _game(self, d: PS4Debug) -> GameState:
+        st = detect_process(d, self.profile, GameState())
+        if not st.running or st.pid is None:
+            raise GscInjectError("Black Ops II is not running (ps4debug sees no BO2 eboot.bin process)")
+        return st
+
+    def _regions(self, maps: list[MapEntry]) -> list[MapEntry]:
+        cap = int(self.g.max_region_mb * 1024 * 1024)
+        out = []
+        for m in maps:
+            if not m.prot & PROT_READ or m.size <= 0:
+                continue
+            if m.prot & PROT_EXEC and not self.g.scan_exec:
+                continue
+            if m.size > cap:
+                continue
+            out.append(m)
+        return out
+
+    @staticmethod
+    def _readable(maps: list[MapEntry], addr: int, n: int = 1) -> bool:
+        return any(m.start <= addr and addr + n <= m.end and m.prot & PROT_READ for m in maps)
+
+    def _scan(self, d: PS4Debug, pid: int, regions: list[MapEntry], needles: list[bytes],
+              align: int, progress: Progress, p0: int, p1: int, label: str,
+              stop_after: Callable[[int, bytes], bool] | None = None) -> dict[bytes, list[int]]:
+        """Read regions chunk by chunk, return {needle: [addresses]}."""
+        chunk = max(64 * 1024, int(self.g.chunk_kb * 1024))
+        budget = int(self.g.max_scan_mb * 1024 * 1024)
+        overlap = max(len(n) for n in needles) - 1
+        total = min(budget, sum(r.size for r in regions)) or 1
+        done = 0
+        hits: dict[bytes, list[int]] = {n: [] for n in needles}
+        seen: set[tuple[bytes, int]] = set()
+        t0 = time.monotonic()
+        for r in regions:
+            addr, carry = r.start, b""
+            while addr < r.end and done < budget:
+                self._check_cancel()
+                n = min(chunk, r.end - addr)
+                try:
+                    data = d.read_memory(pid, addr, n)
+                except PS4DebugError:
+                    if not d.connected:
+                        raise
+                    carry, addr, done = b"", addr + n, done + n  # unreadable page range
+                    continue
+                buf, base = carry + data, addr - len(carry)
+                for nd in needles:
+                    pos = buf.find(nd)
+                    while pos >= 0:
+                        a = base + pos
+                        if a % align == 0 and (nd, a) not in seen:
+                            seen.add((nd, a))
+                            hits[nd].append(a)
+                            if stop_after and stop_after(a, nd):
+                                return hits
+                        pos = buf.find(nd, pos + 1)
+                carry = buf[-overlap:] if overlap > 0 else b""
+                addr += n
+                done += n
+                pct = p0 + int((p1 - p0) * min(done, total) / total)
+                rate = done / max(time.monotonic() - t0, 1e-3) / 1e6
+                progress(pct, f"{label}: {done / 1e6:,.0f}/{total / 1e6:,.0f} MB ({rate:.1f} MB/s)")
+        return hits
+
+    # ------------------------------------------------------------- locate --
+    def validate_at(self, d: PS4Debug, pid: int, maps: list[MapEntry], struct_addr: int,
+                    target: str) -> ScriptAsset | None:
+        no = int(self.g.name_offset)
+        try:
+            raw = d.read_memory(pid, struct_addr, 64)
+        except PS4DebugError:
+            return None
+        name_ptr = _q(raw, no)
+        want = target.encode() + b"\0"
+        if not self._readable(maps, name_ptr, len(want)):
+            return None
+        try:
+            if d.read_memory(pid, name_ptr, len(want)) != want:
+                return None
+        except PS4DebugError:
+            return None
+
+        name_span = set(range(no, no + 8))
+        buf_offs = [int(self.g.buffer_offset)] if self.g.buffer_offset >= 0 else \
+            [o for o in range(0, 57, 8) if o not in name_span]
+        buffers = []
+        for bo in buf_offs:
+            p = _q(raw, bo)
+            if not self._readable(maps, p, gsc.HEADER_SIZE):
+                continue
+            try:
+                head = d.read_memory(pid, p, gsc.HEADER_SIZE)
+            except PS4DebugError:
+                continue
+            if head.startswith(gsc.MAGIC):
+                buffers.append((bo, p, head))
+        if len(buffers) != 1:
+            return None
+        bo, buf, head = buffers[0]
+        used = name_span | set(range(bo, bo + 8))
+        len_offs = [int(self.g.len_offset)] if self.g.len_offset >= 0 else \
+            [o for o in range(0, 61, 4) if not used & set(range(o, o + 4))]
+        lens = []
+        for lo in len_offs:
+            v = _d(raw, lo)
+            if gsc.HEADER_SIZE < v <= MAX_SCRIPT and self._readable(maps, buf, v):
+                info = gsc.parse(head, size=v)
+                if info.ok and v >= info.header.min_size:
+                    lens.append((lo, v, info))
+        if not lens:
+            return None
+        notes = []
+        if len(lens) > 1:
+            # prefer the field between the name and buffer pointers (ScriptParseTree order)
+            between = [x for x in lens if min(no, bo) < x[0] < max(no, bo)]
+            lens = between or sorted(lens, key=lambda x: x[0])
+            notes.append(f"several length candidates; chose +{lens[0][0]} (set [gsc] len_offset to override)")
+        lo, v, info = lens[0]
+        return ScriptAsset(struct_addr, target, name_ptr, buf, v, no, lo, bo, info, notes)
+
+    def locate(self, d: PS4Debug, pid: int, target: str, progress: Progress) -> ScriptAsset:
+        maps = d.process_maps(pid)
+        if self.g.asset_address:
+            a = self.validate_at(d, pid, maps, int(self.g.asset_address), target)
+            if a:
+                progress(40, f"Configured asset address validated: {a.describe()}")
+                return a
+            raise GscInjectError(f"[gsc] asset_address {int(self.g.asset_address):#x} does not hold a valid "
+                                 f"'{target}' asset in this process. Clear it to use automatic search.")
+        regions = self._regions(maps)
+        progress(3, f"Searching {len(regions)} readable regions ({sum(r.size for r in regions) / 1e6:,.0f} MB) "
+                    f"for '{target}'")
+        needle = target.encode() + b"\0"
+        names = self._scan(d, pid, regions, [needle], 1, progress, 3, 45, "Pass 1/2 (asset name)")[needle]
+        if not names:
+            raise GscInjectError(
+                f"'{target}' not found in game memory. Is a multiplayer map/lobby loaded? (Script assets are "
+                "only in memory while their fastfile is loaded.) Raise [gsc] max_scan_mb if it was hit.")
+        progress(46, f"Name found at {len(names)} address(es): " + ", ".join(f"{a:#x}" for a in names[:6]))
+        no = int(self.g.name_offset)
+        ptr_needles = {struct.pack("<Q", a): a for a in names}
+        found: list[ScriptAsset] = []
+
+        def check(addr: int, _nd: bytes) -> bool:
+            a = self.validate_at(d, pid, maps, addr - no, target)
+            if a:
+                found.append(a)
+                return True
+            return False
+
+        self._scan(d, pid, regions, list(ptr_needles), 8, progress, 46, 92, "Pass 2/2 (asset header)", check)
+        if not found:
+            raise GscInjectError(
+                f"Found the name '{target}' but no pointer to it validated as a script asset (pointer to a "
+                "T6 GSC buffer + consistent length). The PS4 port may use a different layout: set "
+                "[gsc] name_offset/buffer_offset/len_offset, or asset_address from a verified source.")
+        a = found[0]
+        progress(94, f"Validated: {a.describe()}")
+        for n in a.notes:
+            log.warning(n)
+        return a
+
+    # ------------------------------------------------------------- inject --
+    def _load_records(self) -> list[RestoreRecord]:
+        try:
+            return [RestoreRecord(**r) for r in json.loads(self.restore_file.read_text())]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _save_records(self, recs: list[RestoreRecord]) -> None:
+        try:
+            self.restore_file.parent.mkdir(parents=True, exist_ok=True)
+            self.restore_file.write_text(json.dumps([asdict(r) for r in recs], indent=2))
+        except OSError as e:
+            log.warning("could not save restore record: %s", e)
+
+    def inject(self, script: bytes, script_name: str, progress: Progress) -> str:
+        info = gsc.parse(script)
+        if not info.ok:
+            raise GscInjectError("script failed validation: " + "; ".join(info.problems))
+        if len(script) > MAX_SCRIPT:
+            raise GscInjectError("script too large")
+        target = self.g.target_script
+        try:
+            with self._dbg() as d:
+                game = self._game(d)
+                pid = game.pid
+                progress(2, f"Game PID {pid} ({game.title_id})")
+                asset = self.locate(d, pid, target, progress)
+                recs = [r for r in self._load_records() if r.pid == pid]
+                previous = next((r for r in recs if r.asset == asset.address), None)
+                if previous is None and asset.length == 0:
+                    raise GscInjectError("asset has zero length; refusing")
+                if info.endian != asset.header.endian:
+                    raise GscInjectError(
+                        f"byte-order mismatch: the game's own script is {asset.header.endian}-endian, your script "
+                        f"is {info.endian}-endian. Recompile for the matching platform "
+                        f"({'-s pc' if asset.header.endian == 'little' else '-s ps3'}).")
+                progress(95, f"Script OK ({info.summary()}); byte order matches the game")
+
+                lo, hi = asset.span
+                original_span = d.read_memory(pid, asset.address + lo, hi - lo)
+                size = len(script)
+                alloc_size = (size + ALLOC_ALIGN - 1) // ALLOC_ALIGN * ALLOC_ALIGN
+                addr = d.alloc(pid, alloc_size)
+                d.write_memory(pid, addr, script)
+                back = d.read_memory(pid, addr, size)
+                if hashlib.sha256(back).digest() != hashlib.sha256(script).digest():
+                    raise GscInjectError(f"read-back of script at {addr:#x} does not match what was written")
+                progress(97, f"Script written to {addr:#x} ({alloc_size:#x} bytes allocated) and verified")
+
+                new_span = bytearray(original_span)
+                struct.pack_into("<I", new_span, asset.len_off - lo, size)
+                struct.pack_into("<Q", new_span, asset.buf_off - lo, addr)
+                d.write_memory(pid, asset.address + lo, bytes(new_span))
+                check_maps = d.process_maps(pid)
+                after = self.validate_at(d, pid, check_maps, asset.address, target)
+                if not after or after.buffer != addr or after.length != size:
+                    d.write_memory(pid, asset.address + lo, original_span)  # roll back
+                    raise GscInjectError("asset did not validate after patching; original pointer restored")
+                if previous is not None:
+                    original_hex = previous.original_hex  # keep the game's true original
+                    recs.remove(previous)
+                else:
+                    original_hex = original_span.hex()
+                recs.append(RestoreRecord(pid, game.title_id, asset.address, lo, original_hex, addr,
+                                          alloc_size, script_name, hashlib.sha256(script).hexdigest(),
+                                          time.strftime("%Y-%m-%dT%H:%M:%S")))
+                self._save_records(recs)
+                try:
+                    if self.cfg.ps4debug.notify:
+                        d.notify(f"GSC injected: {script_name}", self.cfg.ps4debug.notify_type)
+                except PS4DebugError:
+                    pass
+        except PS4DebugError as e:
+            self.history.add("inject_gsc", script_name, False, str(e))
+            raise GscInjectError(f"ps4debug: {e}") from e
+        except GscInjectError as e:
+            self.history.add("inject_gsc", script_name, False, str(e))
+            raise
+        msg = (f"VERIFIED: {target} now points to your script ({size:,} bytes @ {addr:#x}). "
+               "It runs the next time the game loads this script: start a private match / custom game "
+               "(or restart the map) from the lobby.")
+        self.history.add("inject_gsc", script_name, True, msg, game.title_id, hashlib.sha256(script).hexdigest())
+        progress(100, msg)
+        return msg
+
+    def restore(self, progress: Progress) -> str:
+        recs = self._load_records()
+        if not recs:
+            return "Nothing to restore (no GSC injection recorded)."
+        try:
+            with self._dbg() as d:
+                game = self._game(d)
+                live = [r for r in recs if r.pid == game.pid]
+                stale = len(recs) - len(live)
+                if not live:
+                    self._save_records([])
+                    return (f"The recorded injection(s) belong to an earlier game session ({stale}); the game has "
+                            "restarted, so its scripts are already original. Records cleared.")
+                for r in live:
+                    orig = bytes.fromhex(r.original_hex)
+                    d.write_memory(game.pid, r.asset + r.span_off, orig)
+                    if d.read_memory(game.pid, r.asset + r.span_off, len(orig)) != orig:
+                        raise GscInjectError(f"restore of asset {r.asset:#x} did not read back correctly")
+                    progress(60, f"Asset {r.asset:#x} restored to its original buffer")
+                    # The allocation is intentionally NOT freed: the script VM may still reference code
+                    # it already linked from it, and freeing it could crash the game. It is a few KB.
+        except PS4DebugError as e:
+            raise GscInjectError(f"ps4debug: {e}") from e
+        self._save_records([])
+        msg = ("Original script pointer restored and verified. Already-running script code stays active until "
+               "the map/match reloads.")
+        self.history.add("restore_gsc", "", True, msg)
+        progress(100, msg)
+        return msg
+
+    def dump_original(self, out: Path, progress: Progress) -> str:
+        with self._dbg() as d:
+            game = self._game(d)
+            asset = self.locate(d, game.pid, self.g.target_script, progress)
+            data = d.read_memory(game.pid, asset.buffer, asset.length)
+        out.write_bytes(data)
+        msg = f"Dumped {asset.length:,} bytes of {asset.name} to {out} ({asset.header.endian}-endian)"
+        progress(100, msg)
+        return msg

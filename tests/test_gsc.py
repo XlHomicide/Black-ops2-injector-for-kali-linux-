@@ -1,0 +1,163 @@
+import os
+import stat
+import struct
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from bo2inject import config as config_mod
+from bo2inject.formats import gsc
+from bo2inject.gsc_compiler import CompileError, compile_source
+from bo2inject.gsc_inject import GscInjectError, GscInjector
+from bo2inject.history import History
+from bo2inject.injector import Injector
+from sim_console import ASSET_ADDR, ORIG_BUF, SimConsole, build_t6
+
+
+@pytest.fixture
+def sim():
+    s = SimConsole(ps4debug_running=True)
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def cfg(sim, tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "STATE_DIR", tmp_path / "state")
+    c = config_mod.load(config_mod.BUNDLED_CONFIG)
+    c.console.host = "127.0.0.1"
+    c.console.ftp_port, c.console.binloader_port = sim.ftp_port, sim.binloader_port
+    c.console.ps4debug_port, c.console.klog_port = sim.ps4debug_port, sim.klog_port
+    c.console.timeout = 3.0
+    c.gsc.chunk_kb = 256
+    return c
+
+
+def gi(cfg, tmp_path, cancel=None):
+    inj = Injector(cfg, cfg.games["bo2"], History(tmp_path / "h.jsonl"))
+    return GscInjector(cfg, cfg.games["bo2"], inj._dbg, inj.history, cancel)
+
+
+def noop(_p, _m):
+    pass
+
+
+# ----------------------------------------------------------------- format --
+def test_t6_header_parse():
+    info = gsc.parse(build_t6())
+    assert info.ok and info.endian == "little" and info.header.exports_count == 3
+    big = gsc.parse(build_t6(endian="big"))
+    assert big.ok and big.endian == "big"
+    assert not gsc.parse(b"\x80GSC\r\n\x00\x06" + b"\xff" * 56).ok
+    assert not gsc.parse(b"hello").ok
+    assert gsc.looks_like_source(b"init()\n{\n    level thread foo();\n}\n")
+    assert not gsc.looks_like_source(build_t6())
+
+
+# ------------------------------------------------------------------ locate --
+def test_locate_finds_real_asset_and_skips_decoys(cfg, tmp_path, sim):
+    g = gi(cfg, tmp_path)
+    inj = Injector(cfg, cfg.games["bo2"])
+    with inj._dbg() as d:
+        a = g.locate(d, sim.game_pid, cfg.gsc.target_script, noop)
+    assert a.address == ASSET_ADDR
+    assert (a.name_off, a.len_off, a.buf_off) == (0, 8, 16)
+    assert a.buffer == ORIG_BUF and a.length == len(sim.orig_script)
+    assert a.header.endian == "little"
+
+
+def test_locate_not_in_memory(cfg, tmp_path, sim):
+    cfg.gsc.target_script = "maps/mp/does_not_exist.gsc"
+    with pytest.raises(GscInjectError, match="not found in game memory"):
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+
+
+def test_bad_configured_address_rejected(cfg, tmp_path, sim):
+    cfg.gsc.asset_address = ASSET_ADDR + 8
+    with pytest.raises(GscInjectError, match="does not hold a valid"):
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+
+
+# ------------------------------------------------------------------ inject --
+def test_inject_verify_reinject_restore(cfg, tmp_path, sim):
+    g = gi(cfg, tmp_path)
+    mine = build_t6(body_len=0x900, seed=7)
+    msg = g.inject(mine, "menu.gsc", noop)
+    assert "VERIFIED" in msg
+    length, ptr = sim.asset_state()
+    assert length == len(mine) and ptr != ORIG_BUF
+    assert sim.mem.read(ptr, len(mine)) == mine
+    assert any("GSC injected" in n for n in sim.notifications)
+
+    # inject again: original must still be what restore puts back
+    mine2 = build_t6(body_len=0xA00, seed=8)
+    g.inject(mine2, "menu2.gsc", noop)
+    assert sim.asset_state()[0] == len(mine2)
+
+    g.restore(noop)
+    assert sim.asset_state() == (len(sim.orig_script), ORIG_BUF)
+    assert "Nothing to restore" in g.restore(noop)
+
+
+def test_endian_mismatch_blocked(cfg, tmp_path, sim):
+    with pytest.raises(GscInjectError, match="byte-order mismatch"):
+        gi(cfg, tmp_path).inject(build_t6(endian="big", seed=3), "ps3.gsc", noop)
+    assert sim.asset_state() == (len(sim.orig_script), ORIG_BUF)  # untouched
+
+
+def test_invalid_script_blocked(cfg, tmp_path, sim):
+    with pytest.raises(GscInjectError, match="validation"):
+        gi(cfg, tmp_path).inject(b"\x80GSC\r\n\x00\x06" + b"\xff" * 100, "bad.gsc", noop)
+
+
+def test_game_not_running(cfg, tmp_path, sim):
+    sim.set_running(False)
+    with pytest.raises(GscInjectError, match="not running"):
+        gi(cfg, tmp_path).inject(build_t6(), "x.gsc", noop)
+
+
+def test_restore_after_game_restart_clears_stale(cfg, tmp_path, sim):
+    g = gi(cfg, tmp_path)
+    g.inject(build_t6(seed=5), "m.gsc", noop)
+    sim.restart_game()
+    assert "earlier game session" in g.restore(noop)
+
+
+def test_cancel(cfg, tmp_path, sim):
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(GscInjectError, match="cancelled"):
+        gi(cfg, tmp_path, ev).inject(build_t6(), "x.gsc", noop)
+
+
+def test_dump_original(cfg, tmp_path, sim):
+    out = tmp_path / "orig.gscbin"
+    gi(cfg, tmp_path).dump_original(out, noop)
+    assert out.read_bytes() == sim.orig_script
+
+
+# ---------------------------------------------------------------- compiler --
+def test_compile_with_external_tool(tmp_path):
+    tool = tmp_path / "fake-gsc-tool"
+    tool.write_text(f"""#!{sys.executable}
+import sys, pathlib
+sys.path.insert(0, {str(Path(__file__).parent)!r}); sys.path.insert(0, {str(Path(__file__).parent.parent)!r})
+from sim_console import build_t6
+src = pathlib.Path(sys.argv[-1])
+if "syntax error" in src.read_text():
+    print("error: bad syntax", file=sys.stderr); sys.exit(1)
+out = pathlib.Path("compiled/t6"); out.mkdir(parents=True)
+(out / (src.stem + ".gscbin")).write_bytes(build_t6(seed=4))
+""")
+    tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+    src = tmp_path / "menu.gsc"
+    src.write_text("init()\n{\n    level thread onPlayerConnect();\n}\n")
+    r = compile_source(src, str(tool), ["-m", "comp", "-g", "t6", "-s", "pc", "{input}"])
+    assert gsc.parse(r.data).ok and r.output_name == "menu.gscbin"
+    src.write_text("syntax error")
+    with pytest.raises(CompileError, match="bad syntax"):
+        compile_source(src, str(tool), ["{input}"])
+    with pytest.raises(CompileError, match="not found"):
+        compile_source(src, "definitely-not-installed-gsc-tool", ["{input}"])
