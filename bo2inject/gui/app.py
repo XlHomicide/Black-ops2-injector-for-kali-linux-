@@ -1,0 +1,614 @@
+"""PySide6 GUI. All network work runs in a QThreadPool so the UI never blocks,
+and every worker catches every exception, so a disconnect, a closed game or
+a bad payload is reported in the console instead of crashing the app."""
+from __future__ import annotations
+
+import logging
+import sys
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QFont, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
+)
+
+from .. import __version__, config as config_mod, logsetup
+from ..compat import Method, Report, analyze, write_manifest
+from ..history import History
+from ..injector import ConsoleStatus, InjectError, Injector
+from .theme import STYLESHEET, COLORS
+
+log = logging.getLogger("bo2inject.gui")
+
+
+# ---------------------------------------------------------------- workers --
+class WorkerSignals(QObject):
+    progress = Signal(int, str)
+    done = Signal(object)
+    failed = Signal(str)
+
+
+class Worker(QRunnable):
+    def __init__(self, fn, *args):
+        super().__init__()
+        self.fn, self.args = fn, args
+        self.signals = WorkerSignals()
+        # The Python wrapper must outlive the thread: MainWindow keeps a
+        # reference until `done`/`failed` is delivered, so disable Qt autodelete.
+        self.setAutoDelete(False)
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            res = self.fn(*self.args, self.signals.progress.emit)
+            self.signals.done.emit(res)
+        except InjectError as e:
+            self.signals.failed.emit(str(e))
+        except Exception as e:  # noqa: BLE001 - never let a worker crash the app
+            log.debug("worker crash\n%s", traceback.format_exc())
+            self.signals.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class LogBridge(QObject):
+    line = Signal(str, int)
+
+
+# ----------------------------------------------------------------- widgets --
+class StatusCard(QFrame):
+    def __init__(self, title: str):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QGridLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        self.dot = QLabel("●")
+        self.dot.setObjectName("dot")
+        self.title = QLabel(title)
+        self.title.setObjectName("cardTitle")
+        self.value = QLabel("Unknown")
+        self.value.setObjectName("cardValue")
+        self.detail = QLabel("")
+        self.detail.setObjectName("cardDetail")
+        self.detail.setWordWrap(True)
+        lay.addWidget(self.dot, 0, 0, 2, 1, Qt.AlignTop)
+        lay.addWidget(self.title, 0, 1)
+        lay.addWidget(self.value, 1, 1)
+        lay.addWidget(self.detail, 2, 1)
+        lay.setColumnStretch(1, 1)
+        self.set("idle", "Unknown", "")
+
+    def set(self, state: str, value: str, detail: str = "") -> None:
+        self.dot.setStyleSheet(f"color: {COLORS[state]}; font-size: 18px;")
+        self.value.setText(value)
+        self.detail.setText(detail)
+        self.detail.setVisible(bool(detail))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, cfg: config_mod.Config):
+        super().__init__()
+        self.cfg = cfg
+        self.profile = cfg.games.get("bo2") or next(iter(cfg.games.values()))
+        self.history = History(cfg.history_file)
+        self.pool = QThreadPool.globalInstance()
+        self.status: ConsoleStatus | None = None
+        self.report: Report | None = None
+        self.payload_data: bytes = b""
+        self.busy = False
+        self._workers: set[Worker] = set()
+
+        self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
+        self.resize(1180, 820)
+        self._build()
+        self._hook_logging()
+        self._load_history()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._auto_refresh)
+        self._update_buttons()
+        log.info("Config: %s", cfg.source)
+        log.info("Offline/local use only. Never use mod menus in online matches.")
+
+    # ------------------------------------------------------------- layout --
+    def _build(self) -> None:
+        root = QWidget()
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(10)
+
+        # connection bar
+        bar = QHBoxLayout()
+        head = QLabel("BLACK OPS II  ·  PS4 INJECTOR")
+        head.setObjectName("header")
+        bar.addWidget(head)
+        bar.addStretch(1)
+        bar.addWidget(QLabel("PS4 IP"))
+        self.ip = QLineEdit(self.cfg.console.host)
+        self.ip.setPlaceholderText("192.168.1.50")
+        self.ip.setFixedWidth(160)
+        self.ip.returnPressed.connect(self.on_connect)
+        bar.addWidget(self.ip)
+        self.btn_connect = QPushButton("Connect / Refresh")
+        self.btn_connect.setObjectName("primary")
+        self.btn_connect.clicked.connect(self.on_connect)
+        self.btn_disconnect = QPushButton("Disconnect")
+        self.btn_disconnect.clicked.connect(self.on_disconnect)
+        self.auto = QCheckBox("Auto-refresh")
+        self.auto.setChecked(self.cfg.console.poll_interval > 0)
+        self.auto.toggled.connect(self._toggle_timer)
+        for w in (self.btn_connect, self.btn_disconnect, self.auto):
+            bar.addWidget(w)
+        outer.addLayout(bar)
+
+        # status cards
+        cards = QHBoxLayout()
+        self.card_ps4 = StatusCard("PS4 CONNECTION")
+        self.card_gh = StatusCard("GOLDHEN")
+        self.card_dbg = StatusCard("PS4DEBUG")
+        self.card_game = StatusCard("BLACK OPS II")
+        for c in (self.card_ps4, self.card_gh, self.card_dbg, self.card_game):
+            cards.addWidget(c, 1)
+        outer.addLayout(cards)
+
+        split = QSplitter(Qt.Horizontal)
+        outer.addWidget(split, 1)
+
+        # left: game info + ps4debug + console controls
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        g_info = QGroupBox("Game")
+        form = QFormLayout(g_info)
+        self.lbl_tid = QLabel("—")
+        self.lbl_title = QLabel("—")
+        self.lbl_ver = QLabel("—")
+        self.lbl_src = QLabel("—")
+        self.lbl_src.setWordWrap(True)
+        self.lbl_src.setObjectName("muted")
+        self.lbl_pid = QLabel("—")
+        for name, w in (("Title ID", self.lbl_tid), ("Title", self.lbl_title), ("Version", self.lbl_ver),
+                        ("Version source", self.lbl_src), ("Process", self.lbl_pid)):
+            w.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow(name, w)
+        self.lbl_supported = QLabel(f"Profile targets: {', '.join(self.profile.supported_versions) or 'any'}")
+        self.lbl_supported.setObjectName("muted")
+        form.addRow("", self.lbl_supported)
+        ll.addWidget(g_info)
+
+        g_dbg = QGroupBox("ps4debug (needed for process detection, ELF load and load verification)")
+        dl = QVBoxLayout(g_dbg)
+        row = QHBoxLayout()
+        self.dbg_path = QLineEdit(self.cfg.ps4debug.payload_path)
+        self.dbg_path.setPlaceholderText("ps4debug-NG .bin for FW 14.02")
+        b = QPushButton("Browse…")
+        b.clicked.connect(self.on_browse_dbg)
+        row.addWidget(self.dbg_path, 1)
+        row.addWidget(b)
+        dl.addLayout(row)
+        self.btn_dbg = QPushButton("Send ps4debug via GoldHEN BinLoader")
+        self.btn_dbg.clicked.connect(self.on_load_dbg)
+        dl.addWidget(self.btn_dbg)
+        ll.addWidget(g_dbg)
+
+        g_ctl = QGroupBox("Console")
+        cl = QVBoxLayout(g_ctl)
+        note = QLabel("No documented remote 'close game' exists in GoldHEN or ps4debug. To restart the game, "
+                      "close it from the PS4 home screen (Options ▸ Close Application) and launch it again.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        cl.addWidget(note)
+        self.btn_reboot = QPushButton("Reboot PS4 (via ps4debug)")
+        self.btn_reboot.setObjectName("danger")
+        self.btn_reboot.clicked.connect(self.on_reboot)
+        cl.addWidget(self.btn_reboot)
+        ll.addWidget(g_ctl)
+        ll.addStretch(1)
+        split.addWidget(left)
+
+        # right: payload
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        g_pl = QGroupBox("Mod menu payload")
+        pl = QVBoxLayout(g_pl)
+        row = QHBoxLayout()
+        self.pl_path = QLineEdit()
+        self.pl_path.setPlaceholderText("Select a PS4 .prx plugin or .elf")
+        self.pl_path.returnPressed.connect(self.on_analyze)
+        b = QPushButton("Browse…")
+        b.clicked.connect(self.on_browse_payload)
+        row.addWidget(self.pl_path, 1)
+        row.addWidget(b)
+        pl.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Method"))
+        self.method = QComboBox()
+        self.method.addItem("Auto (from manifest / format)", None)
+        for m in Method:
+            self.method.addItem(m.label, m)
+        self.method.currentIndexChanged.connect(lambda _i: self.on_analyze())
+        row.addWidget(self.method, 1)
+        self.btn_analyze = QPushButton("Check compatibility")
+        self.btn_analyze.clicked.connect(self.on_analyze)
+        row.addWidget(self.btn_analyze)
+        pl.addLayout(row)
+        self.verdict = QLabel("No payload selected")
+        self.verdict.setObjectName("verdict")
+        pl.addWidget(self.verdict)
+        self.report_view = QPlainTextEdit()
+        self.report_view.setReadOnly(True)
+        self.report_view.setObjectName("mono")
+        self.report_view.setMinimumHeight(170)
+        pl.addWidget(self.report_view, 1)
+        self.chk_override = QCheckBox("I have verified this payload targets my Title ID and game version "
+                                      "(allows UNKNOWN checks; never overrides FAIL)")
+        self.chk_override.toggled.connect(self._update_buttons)
+        self.chk_offline = QCheckBox("I will only use this offline / in private local matches")
+        self.chk_offline.toggled.connect(self._update_buttons)
+        pl.addWidget(self.chk_override)
+        pl.addWidget(self.chk_offline)
+        row = QHBoxLayout()
+        self.btn_inject = QPushButton("Inject")
+        self.btn_inject.setObjectName("primary")
+        self.btn_inject.clicked.connect(self.on_inject)
+        self.btn_verify = QPushButton("Verify loaded")
+        self.btn_verify.clicked.connect(self.on_verify)
+        self.btn_unload = QPushButton("Unload / disable")
+        self.btn_unload.clicked.connect(self.on_unload)
+        self.btn_manifest = QPushButton("Save manifest…")
+        self.btn_manifest.setToolTip("Record that YOU verified this payload for the detected Title ID/version")
+        self.btn_manifest.clicked.connect(self.on_save_manifest)
+        for w in (self.btn_inject, self.btn_verify, self.btn_unload, self.btn_manifest):
+            row.addWidget(w)
+        pl.addLayout(row)
+        rl.addWidget(g_pl, 1)
+        split.addWidget(right)
+        split.setSizes([430, 720])
+
+        # progress + tabs
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("Idle")
+        self.progress.setTextVisible(True)
+        outer.addWidget(self.progress)
+
+        tabs = QTabWidget()
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setObjectName("mono")
+        self.console.setMaximumBlockCount(5000)
+        tabs.addTab(self.console, "Console")
+        self.hist = QTableWidget(0, 6)
+        self.hist.setHorizontalHeaderLabels(["Time", "Action", "Payload", "Title ID", "Result", "Detail"])
+        self.hist.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.hist.verticalHeader().setVisible(False)
+        self.hist.setEditTriggers(QTableWidget.NoEditTriggers)
+        tabs.addTab(self.hist, "Injection history")
+        tabs.setMinimumHeight(190)
+        outer.addWidget(tabs)
+        self.setCentralWidget(root)
+
+        quit_act = QAction("Quit", self)
+        quit_act.setShortcut("Ctrl+Q")
+        quit_act.triggered.connect(self.close)
+        self.addAction(quit_act)
+
+    # ------------------------------------------------------------ logging --
+    def _hook_logging(self) -> None:
+        self.bridge = LogBridge()
+        self.bridge.line.connect(self._append_log)
+        self._handler = logsetup.CallbackHandler(self.bridge.line.emit)
+        logging.getLogger().addHandler(self._handler)
+
+    @Slot(str, int)
+    def _append_log(self, text: str, level: int) -> None:
+        color = COLORS["bad"] if level >= logging.ERROR else COLORS["warn"] if level >= logging.WARNING else COLORS["text"]
+        from datetime import datetime
+        ts = datetime.now().strftime("%H:%M:%S")
+        safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        self.console.appendHtml(f'<span style="color:{COLORS["muted"]}">{ts}</span> '
+                                f'<span style="color:{color}">{safe}</span>')
+        self.console.moveCursor(QTextCursor.End)
+
+    def _load_history(self) -> None:
+        self.hist.setRowCount(0)
+        for e in reversed(self.history.load(300)):
+            r = self.hist.rowCount()
+            self.hist.insertRow(r)
+            vals = [e.time.replace("T", " "), e.action, e.payload, e.title_id, "OK" if e.success else "FAILED", e.detail]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 4:
+                    it.setForeground(QColor(COLORS["ok"] if e.success else COLORS["bad"]))
+                self.hist.setItem(r, c, it)
+
+    # ------------------------------------------------------------ helpers --
+    def _injector(self) -> Injector:
+        self.cfg.console.host = self.ip.text().strip()
+        self.cfg.ps4debug.payload_path = self.dbg_path.text().strip()
+        return Injector(self.cfg, self.profile, self.history)
+
+    def _run(self, label: str, fn, on_done, *args) -> None:
+        if self.busy:
+            log.warning("Another operation is still running")
+            return
+        self.busy = True
+        self._update_buttons()
+        self.progress.setValue(0)
+        self.progress.setFormat(label + " …")
+        w = Worker(fn, *args)
+        self._workers.add(w)
+        w.signals.progress.connect(self._on_progress)
+        w.signals.done.connect(lambda res: self._finish(w, on_done, res, None))
+        w.signals.failed.connect(lambda err: self._finish(w, on_done, None, err))
+        self.pool.start(w)
+
+    @Slot(int, str)
+    def _on_progress(self, pct: int, msg: str) -> None:
+        self.progress.setValue(pct)
+        self.progress.setFormat(f"{pct}%  {msg[:90]}")
+        log.info(msg)
+
+    def _finish(self, worker: Worker, cb, res, err) -> None:
+        self._workers.discard(worker)
+        self.busy = False
+        if err:
+            self.progress.setFormat("FAILED: " + err[:100])
+            log.error(err)
+        else:
+            self.progress.setValue(100)
+        try:
+            cb(res, err)
+        except Exception as e:  # noqa: BLE001
+            log.error("UI update failed: %s", e)
+        self._load_history()
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        st = self.status
+        connected = bool(st and st.reachable)
+        idle = not self.busy
+        dbg = bool(st and st.ps4debug)
+        r = self.report
+        ok_payload = bool(r and not r.blocked and (not r.needs_override or self.chk_override.isChecked()))
+        can_inject = idle and connected and ok_payload and self.chk_offline.isChecked()
+        if r and r.method is Method.GOLDHEN_PLUGIN:
+            can_inject = can_inject and bool(st and st.goldhen and st.game.title_id)
+            self.btn_inject.setText("Install plugin")
+        elif r and r.method is Method.PS4DEBUG_ELF:
+            can_inject = can_inject and dbg and bool(st and st.game.running)
+            self.btn_inject.setText("Inject ELF")
+        else:
+            self.btn_inject.setText("Inject")
+        self.btn_inject.setEnabled(can_inject)
+        self.btn_verify.setEnabled(idle and connected and dbg and bool(r and r.method is Method.GOLDHEN_PLUGIN))
+        self.btn_unload.setEnabled(idle and connected and bool(st and st.goldhen) and bool(r))
+        self.btn_manifest.setEnabled(bool(r and r.method and st and st.game.title_id and st.game.version))
+        self.btn_connect.setEnabled(idle)
+        self.btn_dbg.setEnabled(idle and connected and not dbg)
+        self.btn_reboot.setEnabled(idle and dbg)
+        self.btn_disconnect.setEnabled(idle and st is not None)
+
+    # ------------------------------------------------------------ actions --
+    def on_connect(self) -> None:
+        if not self.ip.text().strip():
+            QMessageBox.warning(self, "PS4 IP", "Enter the PS4's IP address first.")
+            return
+        inj = self._injector()
+        try:
+            config_mod.save(self.cfg)
+        except OSError as e:
+            log.warning("could not save config: %s", e)
+        log.info("Connecting to %s …", self.cfg.console.host)
+        self._run("Checking console", inj.probe, self._on_status)
+
+    def _on_status(self, st: ConsoleStatus | None, err: str | None) -> None:
+        if st is None:
+            self.card_ps4.set("bad", "Error", err or "")
+            return
+        self.status = st
+        ports = ", ".join(f"{k}:{'open' if v else 'closed'}" for k, v in st.open_ports.items())
+        self.card_ps4.set("ok" if st.reachable else "bad", "Reachable" if st.reachable else "Unreachable",
+                          f"{st.host} · {ports} · {st.checked_at}")
+        if st.goldhen:
+            self.card_gh.set("ok", "Detected", st.goldhen_detail +
+                             ("" if st.plugins_dir_ok else " · plugins dir missing (will be created)"))
+        else:
+            self.card_gh.set("bad" if st.reachable else "idle", "Not detected", st.goldhen_detail)
+        if st.ps4debug:
+            self.card_dbg.set("ok", f"Running v{st.ps4debug_version}", f"port {self.cfg.console.ps4debug_port}")
+        else:
+            self.card_dbg.set("warn" if st.reachable else "idle", "Not running", "optional for plugin install")
+        g = st.game
+        state = "ok" if g.running else "warn" if (g.mounted or g.installed) else "bad"
+        self.card_game.set(state, g.status_text, g.title or "")
+        self.lbl_tid.setText(g.title_id or "—")
+        self.lbl_title.setText(g.title or "—")
+        ver = g.version or "—"
+        sup = self.profile.supported_versions
+        if g.version and sup and g.version not in sup:
+            ver += "   ⚠ not a profile-supported version"
+        self.lbl_ver.setText(ver)
+        self.lbl_src.setText(g.version_source or "—")
+        self.lbl_pid.setText(str(g.pid) if g.pid is not None else ("unknown (no ps4debug)" if g.running is None else "—"))
+        for e in st.errors:
+            log.warning(e)
+        for n in g.notes:
+            log.info(n)
+        if self.pl_path.text().strip():
+            self.on_analyze(quiet=True)
+        self._toggle_timer(self.auto.isChecked())
+
+    def on_disconnect(self) -> None:
+        self.timer.stop()
+        self.status = None
+        for c in (self.card_ps4, self.card_gh, self.card_dbg, self.card_game):
+            c.set("idle", "Unknown", "")
+        for l in (self.lbl_tid, self.lbl_title, self.lbl_ver, self.lbl_src, self.lbl_pid):
+            l.setText("—")
+        self.progress.setValue(0)
+        self.progress.setFormat("Disconnected")
+        log.info("Disconnected (no persistent connection is held; nothing on the console was changed)")
+        self._update_buttons()
+
+    def _toggle_timer(self, on: bool) -> None:
+        iv = self.cfg.console.poll_interval
+        if on and iv > 0 and self.status is not None:
+            self.timer.start(int(iv * 1000))
+        else:
+            self.timer.stop()
+
+    def _auto_refresh(self) -> None:
+        if not self.busy and self.status is not None:
+            self._run("Refreshing", self._injector().probe, self._on_status)
+
+    def on_browse_payload(self) -> None:
+        d = str(Path(self.cfg.payload_dir).expanduser())
+        p, _ = QFileDialog.getOpenFileName(self, "Select mod menu payload", d,
+                                           "PS4 payloads (*.prx *.sprx *.elf *.self *.bin);;All files (*)")
+        if p:
+            self.pl_path.setText(p)
+            self.on_analyze()
+
+    def on_browse_dbg(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "Select ps4debug payload", str(Path.home()),
+                                           "Payloads (*.bin *.elf);;All files (*)")
+        if p:
+            self.dbg_path.setText(p)
+
+    def on_analyze(self, quiet: bool = False) -> None:
+        text = self.pl_path.text().strip()
+        if not text:
+            return
+        path = Path(text).expanduser()
+        try:
+            self.payload_data = path.read_bytes()
+        except OSError as e:
+            self.report = None
+            self.verdict.setText(f"Cannot read file: {e}")
+            self._update_buttons()
+            return
+        st = self.status
+        self.report = analyze(path, self.payload_data, self.cfg, self.profile,
+                              st.game if st else None, self.method.currentData(),
+                              goldhen_ok=st.goldhen if st else None,
+                              ps4debug_ok=st.ps4debug if st else None)
+        r = self.report
+        color = COLORS["bad"] if r.blocked else COLORS["warn"] if r.needs_override else COLORS["ok"]
+        self.verdict.setText(f"Verdict: {r.verdict}")
+        self.verdict.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.report_view.setPlainText(r.summary())
+        if not quiet:
+            log.info("Compatibility: %s -> %s", path.name, r.verdict)
+        self._update_buttons()
+
+    def on_load_dbg(self) -> None:
+        p = Path(self.dbg_path.text().strip()).expanduser()
+        if not p.is_file():
+            QMessageBox.warning(self, "ps4debug", "Select a ps4debug(-NG) payload built for your firmware.")
+            return
+        inj = self._injector()
+        config_mod.save(self.cfg)
+        self._run("Loading ps4debug", inj.load_ps4debug, lambda r, e: self.on_connect() if not e else None, p)
+
+    def on_inject(self) -> None:
+        r, st = self.report, self.status
+        if not (r and st):
+            return
+        self.on_analyze(quiet=True)  # re-check against the latest status
+        r = self.report
+        if r.blocked:
+            QMessageBox.critical(self, "Incompatible", "The payload failed compatibility checks.")
+            return
+        path = Path(self.pl_path.text().strip()).expanduser()
+        inj = self._injector()
+        if r.method is Method.GOLDHEN_PLUGIN:
+            self._run("Installing plugin", inj.install_plugin, self._on_injected,
+                      path, self.payload_data, st.game.title_id, r)
+        elif r.method is Method.PS4DEBUG_ELF:
+            if QMessageBox.question(self, "Inject ELF",
+                                    "Load this ELF into the running game?\nIf it targets a different game "
+                                    "version the game will likely crash.") != QMessageBox.Yes:
+                return
+            self._run("Injecting ELF", inj.inject_elf, self._on_injected, path, self.payload_data, r)
+
+    def _on_injected(self, msg, err) -> None:
+        if err:
+            QMessageBox.critical(self, "Operation failed", err)
+        else:
+            QMessageBox.information(self, "Done", msg)
+
+    def on_verify(self) -> None:
+        name = Path(self.pl_path.text().strip()).name
+        self._run("Verifying", self._injector().verify_plugin_loaded,
+                  lambda res, err: (QMessageBox.information if res and res[0] else QMessageBox.warning)(
+                      self, "Verification", res[1] if res else (err or "")), name)
+
+    def on_unload(self) -> None:
+        r, st = self.report, self.status
+        name = Path(self.pl_path.text().strip()).name
+        if r and r.method is Method.PS4DEBUG_ELF:
+            QMessageBox.information(self, "Unload",
+                                    "Code loaded with ps4debug cannot be unloaded safely from a running game.\n"
+                                    "Close Black Ops II on the PS4 (Options ▸ Close Application) to remove it.")
+            return
+        tid = st.game.title_id if st else ""
+        box = QMessageBox(self)
+        box.setWindowTitle("Disable plugin")
+        box.setText(f"Remove {name} from [{tid}] in plugins.ini?")
+        box.setInformativeText("The game must be restarted for this to take effect.")
+        keep = box.addButton("Disable (keep file)", QMessageBox.AcceptRole)
+        delete = box.addButton("Disable and delete file", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() not in (keep, delete):
+            return
+        self._run("Disabling plugin", self._injector().uninstall_plugin, self._on_injected,
+                  name, tid, box.clickedButton() is delete)
+
+    def on_save_manifest(self) -> None:
+        r, st = self.report, self.status
+        if not (r and st and r.method):
+            return
+        if QMessageBox.question(
+                self, "Save manifest",
+                f"Only do this if you have confirmed (e.g. from the author's release notes) that\n{r.path.name}\n"
+                f"targets {st.game.title_id} version {st.game.version}.\n\nWrite the manifest?") != QMessageBox.Yes:
+            return
+        try:
+            out = write_manifest(r.path, self.payload_data, r.method, [st.game.title_id], [st.game.version])
+            log.info("Manifest written: %s", out)
+        except OSError as e:
+            log.error("Manifest not written: %s", e)
+        self.on_analyze()
+
+    def on_reboot(self) -> None:
+        if QMessageBox.warning(self, "Reboot PS4",
+                               "Reboot the console now?\n\nOn FW 14.02 the jailbreak is not persistent: you must "
+                               "re-run the exploit and GoldHEN after it restarts.",
+                               QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._run("Rebooting", lambda prog: self._injector().reboot(),
+                  lambda _r, e: (log.info("Reboot command sent") if not e else None, self.on_disconnect()))
+
+    def closeEvent(self, ev) -> None:  # noqa: N802
+        self.timer.stop()
+        logging.getLogger().removeHandler(self._handler)
+        self.pool.waitForDone(3000)
+        super().closeEvent(ev)
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = config_mod.load()
+    logsetup.setup(cfg.log_file)
+    app = QApplication(argv if argv is not None else sys.argv)
+    app.setApplicationName("bo2-injector")
+    app.setStyleSheet(STYLESHEET)
+    app.setFont(QFont("Inter", 10))
+    w = MainWindow(cfg)
+    w.show()
+    return app.exec()

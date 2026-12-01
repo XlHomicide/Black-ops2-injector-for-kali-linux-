@@ -1,0 +1,224 @@
+# BO2 PS4 Injector (GoldHEN)
+
+A desktop tool for Kali Linux that loads mod menu payloads into **Call of Duty: Black Ops II
+on a jailbroken PS4** running GoldHEN. It uses only documented GoldHEN interfaces plus the
+open-source ps4debug payload, and it **checks the result of every operation itself**
+instead of trusting that a command worked.
+
+> Offline / local use only. This tool has no anti-cheat bypass, no online features and
+> no remote-console targeting. Do not use mod menus in public online matches: it ruins
+> games for other players and gets accounts banned.
+
+![screenshot](docs/screenshot.png)
+*(Screenshot taken against the bundled simulated console, not real hardware.)*
+
+---
+
+## 1. Feasibility findings (researched December 2026)
+
+| Question | Finding | Confidence |
+|---|---|---|
+| Is there a PS4 version of BO2? | Yes. A **native PS4/PS5 port** by Iron Galaxy shipped in July 2026. It is *not* PS3 emulation. | News reports and the PS Store listing |
+| Do PS3 menus (SPRX/ELF) work? | **No.** The PS3 build is PowerPC64 (Cell); the PS4 port is x86-64. The checker rejects PS3 files outright. | Certain (architecture) |
+| Does GoldHEN run on FW 14.02? | Yes. **GoldHEN v2.4b18.14** added 14.02. It is loaded through the browser (WebKit / "Afterglow") exploit and has to be re-run after **every reboot**. | Release post and multiple scene sites |
+| What does GoldHEN itself provide? | FTP server (2121), BinLoader (9090, marked experimental upstream), klog (3232), and the **plugin system**: `.prx` files in `/data/GoldHEN/plugins/`, enabled per title in `/data/GoldHEN/plugins.ini`, and loaded **when the game starts**. | GoldHEN README and plugin repo README |
+| Can GoldHEN read/write a running game's memory? | **No documented API.** GoldHEN's source is private and it publishes no remote process/memory protocol. | GoldHEN README |
+| What provides live process access? | **ps4debug** (third-party, port 744). **ps4debug-NG 1.3.4** is reported to support 14.02. Its protocol is open source and is implemented here. | ps4debug source; scene reports for -NG |
+| Is there a BO2 1.11 PS4 menu? | Community menus exist. One example is *R3D AC1D* v3.52, whose author says it is "Loaded using GoldHEN Plugin loading system" for 1.11. This tool **does not bundle or download** any menu; you supply your own. | Author's README (unverified by me) |
+| BO2 PS4 Title ID | **CUSA57548** is community-reported (from a forum post about a 1.10 loader). Other regions are unconfirmed, so the app reads the real ID from your console. | Low; the app verifies it at runtime |
+
+**Conclusion.** Injection is feasible through two real mechanisms:
+
+1. **GoldHEN plugin (recommended).** Upload the `.prx`, register it in `plugins.ini` under the
+   game's Title ID, and restart the game. GoldHEN loads it at boot. This is how the existing
+   BO2 1.11 PS4 menus are distributed.
+2. **ps4debug ELF load.** Load a plain x86-64 ELF into the *running* game with ps4debug's
+   `CMD_PROC_ELF`. Only use this for payloads built for it.
+
+**Not supported:** GSC script injection. It needs game-version-specific engine offsets for the
+PS4 port, and I could not verify any. This tool will not ship invented addresses. See §8.
+
+## 2. Architecture
+
+```
+┌──────────────── Kali Linux ────────────────┐            ┌──────── PS4 (FW 14.02 + GoldHEN) ────────┐
+│ GUI (PySide6, worker threads)              │            │                                           │
+│   │                                        │   TCP 2121 │ GoldHEN FTP ── /data/GoldHEN/plugins/*.prx│
+│   ├─ injector.py  (verified workflows) ────┼───────────▶│              ── /data/GoldHEN/plugins.ini │
+│   │    ├─ net/goldhen.py  FTP, BinLoader,  │            │              ── /mnt/sandbox/pfsmnt/...   │
+│   │    │                  plugins.ini edit │   TCP 9090 │ GoldHEN BinLoader ── runs ps4debug.bin    │
+│   │    ├─ net/ps4debug.py ps4debug proto ──┼───────────▶│                                           │
+│   │    └─ game.py  Title ID / version / PID│   TCP 744  │ ps4debug(-NG) ── process list/info/maps,  │
+│   ├─ compat.py  format+arch+manifest checks│───────────▶│                  ELF load, notify, reboot │
+│   ├─ formats/   ELF/SELF/PS3/GSC, PARAM.SFO│            │                                           │
+│   ├─ history.py JSONL history              │            │ Black Ops II (eboot.bin) ◀── plugin loaded│
+│   └─ config.py  TOML config                │            │                               at game boot│
+└────────────────────────────────────────────┘            └───────────────────────────────────────────┘
+```
+
+How each status in the UI is determined:
+
+| UI item | How it is established |
+|---|---|
+| PS4 connection | TCP connect to 2121 / 9090 / 744 / 3232. ICMP ping is not used because it needs root. |
+| GoldHEN | FTP on 2121 answers **and** `/data/GoldHEN` exists. Other homebrew FTP servers also use 2121, so the port alone is not enough. |
+| ps4debug | Answers `CMD_VERSION` on port 744. |
+| Black Ops II running | With ps4debug: an `eboot.bin` process whose `CMD_PROC_INFO` Title ID is BO2's. Without ps4debug: `/mnt/sandbox/pfsmnt/<TID>-app0` is mounted, shown as "probably running". |
+| Title ID | From the running process (ps4debug), else from the mounted or installed `param.sfo` whose `TITLE` contains "Black Ops II". |
+| Game version | `APP_VER` from `/mnt/sandbox/pfsmnt/<TID>-patch0/sce_sys/param.sfo` (the update), falling back to `-app0` and then `/system_data/priv/appmeta/<TID>/param.sfo`. The source path is shown in the UI. |
+
+How each operation is verified:
+
+| Operation | Verification |
+|---|---|
+| Load ps4debug | After sending via BinLoader, poll port 744 until `CMD_VERSION` answers. A timeout is reported as failure. |
+| Install plugin | Upload, **read back and compare SHA-256**. Back up `plugins.ini`, edit it while preserving your existing content, then re-read it and confirm the entry. |
+| Verify loaded | ps4debug `CMD_PROC_MAPS` on the game PID. The plugin counts as loaded only if its module name appears in the map list. |
+| Inject ELF | `CMD_PROC_ELF` must return `CMD_SUCCESS` twice, **and** a new executable region must appear in the memory maps. |
+| Unload plugin | Remove the `plugins.ini` entry and re-read to confirm it is gone. The plugin stays in memory until the game restarts. |
+
+## 3. Install on Kali Linux
+
+```bash
+git clone <this repo> && cd Told-you-so/ps4-bo2-injector
+./install.sh          # add --dev to also install the test tools
+./run.sh              # or open "BO2 PS4 Injector" from the application menu
+```
+
+The installer installs the Qt runtime libraries with apt, creates a private `.venv` (Kali's
+system Python is externally managed), copies the config to
+`~/.config/bo2-injector/config.toml` and creates `~/bo2-payloads/`.
+
+Command-line helpers (no GUI needed):
+```bash
+./run.sh status --host 192.168.1.50
+./run.sh analyze ~/bo2-payloads/menu.prx --host 192.168.1.50
+```
+
+## 4. Connecting to the PS4
+
+1. On the PS4, run the 14.02 exploit host in the web browser and load **GoldHEN 2.4b18.14 or newer**.
+   Repeat this after every reboot.
+2. In the GoldHEN menu (hold the **Options** button → *GoldHEN*): enable **FTP Server**, **BinLoader Server**,
+   and under *Plugins* enable **plugin loading**.
+3. Find the console IP: *Settings ▸ Network ▸ View Connection Status*. Put the PC on the same LAN
+   (wired is best). Open TCP 2121, 9090 and 744 if your Kali firewall blocks outbound traffic to the LAN.
+4. In the app, enter the IP and click **Connect / Refresh**. The GoldHEN card should turn green.
+5. *(Recommended)* Get a **ps4debug-NG** build for 14.02 from its official release page, select the
+   `.bin` under *ps4debug*, and click **Send ps4debug via GoldHEN BinLoader**. The ps4debug card turns green
+   only after the payload actually answers. ps4debug is required for: confirming the game process and
+   PID, *Verify loaded*, ELF injection, PS4 notifications, and reboot.
+
+## 5. Loading a payload
+
+1. Start Black Ops II on the PS4 (or at least have it installed), then click **Connect / Refresh**.
+   Check the **Title ID** and **Version** shown. The profile targets **01.11**.
+2. Put your menu file in `~/bo2-payloads/` and **Browse** to it. The compatibility report appears at once.
+3. Read the report:
+   * **FAIL** blocks injection, always. Examples: a PS3 file, wrong architecture, Title ID or version
+     mismatch, SHA-256 mismatch, or a known-bad hash.
+   * **UNKNOWN** means the file carries no machine-readable targeting info (no manifest). If you have
+     confirmed from the menu author that it targets your Title ID and version, tick *"I have verified…"*,
+     or click **Save manifest…** to record that once.
+4. Tick the offline-use box and click **Install plugin** (or **Inject ELF** for ps4debug ELFs).
+5. Plugins: close BO2 on the PS4 (*Options ▸ Close Application*), launch it again, then click
+   **Verify loaded**.
+6. To remove a plugin, click **Unload / disable** and restart the game. ELF injections cannot be unloaded
+   live; close the game instead.
+
+### Payload manifest (optional, recommended)
+Put a `<file>.manifest.json` next to the payload:
+```json
+{
+  "name": "My Menu", "version": "1.0",
+  "method": "goldhen_plugin",
+  "platform": "PS4",
+  "title_ids": ["CUSA57548"],
+  "game_versions": ["01.11"],
+  "sha256": "<sha256 of the payload file>",
+  "dependencies": ["goldhen"],
+  "known_issues": []
+}
+```
+
+## 6. Configuration
+
+`~/.config/bo2-injector/config.toml` holds the ports, GoldHEN paths, the ps4debug payload path,
+game profiles (Title IDs, `title_match` strings, supported versions) and `[[known_issues]]` hashes
+to block. Logs are written to `~/.local/state/bo2-injector/injector.log` and history to
+`~/.local/state/bo2-injector/history.jsonl`.
+
+**Adding another game version or game later:** add or extend a `[games.<key>]` profile. Adding a new
+payload format means adding a detector in `formats/binfmt.py`, a `Method` in `compat.py`, and a
+verified workflow in `injector.py`.
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| PS4 "Unreachable" | The jailbreak doesn't survive a reboot on 14.02, so re-run it. Check the IP, the same subnet/VLAN, and that AP/client isolation is off. |
+| GoldHEN "Not detected" but FTP open | Another FTP payload is running, or GoldHEN failed to load. Re-run GoldHEN. |
+| BinLoader port closed | Enable *BinLoader Server* in the GoldHEN menu. |
+| ps4debug "never answered" | The ps4debug build doesn't match your firmware. Use a 14.02 build of ps4debug-NG. Some builds need a few seconds: raise `wait_seconds`. |
+| Game "Mounted – probably running" | Without ps4debug the app can't confirm the process. Load ps4debug. |
+| Version shows 01.00 | The update isn't installed, or the version was read from base-game metadata (check *Version source*). Install update 1.11. |
+| Verify says "NOT mapped" | Restart the game after installing. Make sure plugin loading is enabled in GoldHEN. Check the Title ID section in `plugins.ini`. The plugin may also have failed to load (wrong version or SDK). |
+| Game crashes on boot after install | The menu doesn't match your game version. Click **Unload / disable** (or delete the line from `/data/GoldHEN/plugins.ini` over FTP) and restart. A backup of `plugins.ini` is kept as `plugins.ini.bak-<timestamp>`. |
+| GUI won't start: `libEGL`/`xcb` errors | Run `./install.sh` again (it installs the Qt libs), or `sudo apt install libegl1 libxcb-cursor0`. |
+
+## 8. Limitations (be aware)
+
+* **I could not test against real hardware.** The protocol code follows the ps4debug sources and
+  the GoldHEN documentation, and the whole workflow passes a test suite against a **simulated** console
+  (`tests/sim_console.py`). That simulator was written from the same documentation, so it proves the
+  logic and error handling, not bit-exact compatibility with ps4debug-NG. Please report anything that
+  differs on a real console.
+* **No live plugin injection.** GoldHEN loads plugins only at game start; it has no documented way to
+  load one into a running game. A game restart is always required.
+* **No remote game close/launch.** Neither GoldHEN nor ps4debug documents one. Restart the game from the
+  PS4 UI. The only remote control is a full console *reboot* (via ps4debug), after which you must
+  re-jailbreak.
+* **No GSC injection.** It needs verified engine offsets for the PS4 port (script asset pointers and
+  per-version addresses), and none have been published or verified. Supporting it later means adding a
+  game profile with offsets taken from a verified source and a workflow that writes the script with
+  `CMD_PROC_WRITE` and verifies it with `CMD_PROC_READ`.
+* **ELF injection** depends on ps4debug's in-process loader. Code loaded this way cannot be unloaded live.
+* **Raw `.bin` payloads** have no header, so their architecture can't be verified. They're only accepted
+  for BinLoader (ps4debug), never as game menus.
+* **Version detection** depends on the PS4 filesystem layout (`pfsmnt`, `appmeta`). The source path is
+  always shown so you can judge it.
+* The **Title ID** `CUSA57548` is community-reported, not confirmed for all regions. The app always
+  shows the ID read from your console.
+
+## 9. Development
+
+```bash
+./install.sh --dev
+.venv/bin/python -m pytest -q          # 19 tests against the simulated console
+.venv/bin/python tests/sim_console.py --dbg   # run a fake PS4 on localhost for UI work
+```
+
+```
+ps4-bo2-injector/
+├── bo2inject/
+│   ├── __main__.py        entry point (GUI + status/analyze CLI)
+│   ├── config.py          TOML config load/save
+│   ├── compat.py          payload compatibility checker + manifests
+│   ├── game.py            Title ID / version / process detection
+│   ├── injector.py        verified workflows (probe, ps4debug, plugin, ELF, reboot)
+│   ├── history.py         JSONL injection history
+│   ├── logsetup.py        rotating log + GUI log bridge
+│   ├── formats/binfmt.py  PS4 ELF/SELF, PS3 SELF/ELF, T6 GSC identification
+│   ├── formats/sfo.py     PARAM.SFO reader/writer
+│   ├── net/goldhen.py     GoldHEN FTP, BinLoader, plugins.ini editor
+│   ├── net/ps4debug.py    ps4debug protocol client
+│   └── gui/               PySide6 window + dark theme
+├── config/config.toml     default configuration
+├── tests/                 simulated console + test suite
+├── install.sh / run.sh
+└── requirements*.txt
+```
+
+Sources: GoldHEN README and plugin repository (github.com/GoldHEN); ps4debug protocol
+(github.com/jogolden/ps4debug, `protocol.h` and `libdebug/csharp`); scene reports on GoldHEN
+2.4b18.14 / FW 14.02 and the Iron Galaxy BO2 port.

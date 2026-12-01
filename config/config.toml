@@ -1,0 +1,43 @@
+# bo2-injector default configuration.
+# The GUI saves your changes to ~/.config/bo2-injector/config.toml.
+
+[console]
+host = ""                 # PS4 IP address, e.g. "192.168.1.50" (Settings > Network > View Connection Status)
+ftp_port = 2121           # GoldHEN built-in FTP server
+binloader_port = 9090     # GoldHEN BinLoader server (enable it in the GoldHEN menu)
+ps4debug_port = 744       # ps4debug / ps4debug-NG (third-party payload)
+klog_port = 3232          # GoldHEN klog server (only probed, never required)
+timeout = 5.0             # seconds per network operation
+poll_interval = 10.0      # seconds between automatic status refreshes (0 = off)
+
+[goldhen]
+root = "/data/GoldHEN"
+plugins_dir = "/data/GoldHEN/plugins"
+plugins_ini = "/data/GoldHEN/plugins.ini"
+
+[ps4debug]
+payload_path = ""         # local path to a ps4debug(-NG) .bin built for FW 14.02
+wait_seconds = 20.0       # how long to wait for port 744 after sending the payload
+notify = true             # show a toast on the PS4 after verified operations
+notify_type = 222
+
+[paths]
+payload_dir = "~/bo2-payloads"
+
+# Game profiles. Title IDs are NOT hard-required: the app also identifies the
+# game by the TITLE field of its PARAM.SFO matching one of `title_match`, and
+# reports whatever Title ID your console actually has installed.
+[games.bo2]
+name = "Call of Duty: Black Ops II"
+title_match = ["Black Ops II", "Black Ops 2"]
+# CUSA57548: community-reported (forum post for a v1.10 BO2 loader plugin).
+# Not confirmed for every region. Add your own ID here once detected.
+title_ids = ["CUSA57548"]
+supported_versions = ["01.11"]
+process_names = ["eboot.bin"]
+
+# Payloads known to be broken/unsafe, by SHA-256.
+# [[known_issues]]
+# sha256 = "..."
+# reason = "crashes on 1.11 when entering a match"
+# block = true

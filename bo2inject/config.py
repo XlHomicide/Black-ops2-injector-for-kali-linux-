@@ -1,0 +1,156 @@
+"""Configuration loading/saving (TOML).
+
+Search order: $BO2INJECT_CONFIG, ~/.config/bo2-injector/config.toml, then the
+bundled config/config.toml. Saving always writes the user file.
+"""
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+BUNDLED_CONFIG = PROJECT_ROOT / "config" / "config.toml"
+USER_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "bo2-injector" / "config.toml"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "bo2-injector"
+
+
+@dataclass
+class ConsoleCfg:
+    host: str = ""
+    ftp_port: int = 2121
+    binloader_port: int = 9090
+    ps4debug_port: int = 744
+    klog_port: int = 3232
+    timeout: float = 5.0
+    poll_interval: float = 10.0
+
+
+@dataclass
+class GoldHENCfg:
+    root: str = "/data/GoldHEN"
+    plugins_dir: str = "/data/GoldHEN/plugins"
+    plugins_ini: str = "/data/GoldHEN/plugins.ini"
+
+
+@dataclass
+class PS4DebugCfg:
+    payload_path: str = ""
+    wait_seconds: float = 20.0
+    notify: bool = True
+    notify_type: int = 222
+
+
+@dataclass
+class GameProfile:
+    key: str
+    name: str
+    title_match: list[str] = field(default_factory=list)
+    title_ids: list[str] = field(default_factory=list)
+    supported_versions: list[str] = field(default_factory=list)
+    process_names: list[str] = field(default_factory=lambda: ["eboot.bin"])
+
+
+@dataclass
+class KnownIssue:
+    sha256: str
+    reason: str
+    block: bool = True
+
+
+@dataclass
+class Config:
+    console: ConsoleCfg = field(default_factory=ConsoleCfg)
+    goldhen: GoldHENCfg = field(default_factory=GoldHENCfg)
+    ps4debug: PS4DebugCfg = field(default_factory=PS4DebugCfg)
+    games: dict[str, GameProfile] = field(default_factory=dict)
+    known_issues: list[KnownIssue] = field(default_factory=list)
+    payload_dir: str = "~/bo2-payloads"
+    source: Path | None = None
+
+    @property
+    def history_file(self) -> Path:
+        return STATE_DIR / "history.jsonl"
+
+    @property
+    def log_file(self) -> Path:
+        return STATE_DIR / "injector.log"
+
+
+def _fill(dc, data: dict):
+    for k, v in (data or {}).items():
+        if hasattr(dc, k):
+            cur = getattr(dc, k)
+            if isinstance(cur, float) and isinstance(v, int):
+                v = float(v)
+            setattr(dc, k, v)
+    return dc
+
+
+def find_config_path() -> Path:
+    env = os.environ.get("BO2INJECT_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    if USER_CONFIG.exists():
+        return USER_CONFIG
+    return BUNDLED_CONFIG
+
+
+def load(path: Path | None = None) -> Config:
+    path = path or find_config_path()
+    data: dict = {}
+    if path.exists():
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    cfg = Config(source=path)
+    _fill(cfg.console, data.get("console"))
+    _fill(cfg.goldhen, data.get("goldhen"))
+    _fill(cfg.ps4debug, data.get("ps4debug"))
+    cfg.payload_dir = data.get("paths", {}).get("payload_dir", cfg.payload_dir)
+    for key, g in data.get("games", {}).items():
+        cfg.games[key] = _fill(GameProfile(key=key, name=g.get("name", key)), g)
+    for ki in data.get("known_issues", []):
+        if "sha256" in ki:
+            cfg.known_issues.append(KnownIssue(ki["sha256"].lower(), ki.get("reason", ""), ki.get("block", True)))
+    return cfg
+
+
+# --- minimal TOML writer for our own schema --------------------------------
+def _toml_val(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def _table(name: str, obj, skip=()) -> list[str]:
+    out = [f"[{name}]"]
+    for k, v in vars(obj).items():
+        if k not in skip:
+            out.append(f"{k} = {_toml_val(v)}")
+    return out + [""]
+
+
+def save(cfg: Config, path: Path | None = None) -> Path:
+    path = path or (cfg.source if cfg.source and cfg.source != BUNDLED_CONFIG else USER_CONFIG)
+    lines = ["# bo2-injector configuration (written by the application)", ""]
+    lines += _table("console", cfg.console)
+    lines += _table("goldhen", cfg.goldhen)
+    lines += _table("ps4debug", cfg.ps4debug)
+    lines += ["[paths]", f"payload_dir = {_toml_val(cfg.payload_dir)}", ""]
+    for key, g in cfg.games.items():
+        lines += _table(f"games.{key}", g, skip=("key",))
+    for ki in cfg.known_issues:
+        lines += ["[[known_issues]]", f"sha256 = {_toml_val(ki.sha256)}",
+                  f"reason = {_toml_val(ki.reason)}", f"block = {_toml_val(ki.block)}", ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines))
+    tmp.replace(path)
+    cfg.source = path
+    return path
