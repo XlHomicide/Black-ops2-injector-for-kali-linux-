@@ -1,13 +1,13 @@
-"""Reads SPOMEN's bundled menu-pack library (github.com/aban-waleed/SPOMEN)
-so its packs can be browsed and used from this app's own GSC workflow.
+"""Reads SPOMEN's menu-pack library (github.com/aban-waleed/SPOMEN) so its
+packs can be browsed and used from this app's own GSC workflow.
 
-SPOMEN's third-party library files are NOT bundled with this project (many
-are third-party community menus SPOMEN collected, not SPOMEN's own
-original work, and are large binary files) - point [paths] menu_library
-at a local checkout's library/ folder instead:
-
-    git clone https://github.com/aban-waleed/SPOMEN ~/SPOMEN
-    (then set menu_library = "~/SPOMEN/library" in the GUI or config.toml)
+A copy of SPOMEN's library/ folder is bundled with this project at
+<repo root>/library/, included with permission from SPOMEN's author (the
+packs themselves are third-party community menus SPOMEN collected, not
+SPOMEN's own original work). [paths] menu_library (config.py) defaults
+to that bundled copy when present; set it to a different path to browse
+a separate checkout instead, e.g. a newer `git clone
+https://github.com/aban-waleed/SPOMEN` elsewhere.
 
 Layout, exactly as SPOMEN's own src/SPOMEN.Core/MenuLibrary.cs reads it:
     <root>/{mp,zm,gm}/<Pack Name>/<script's own target path>.gsc

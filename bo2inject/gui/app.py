@@ -547,10 +547,10 @@ class MainWindow(QMainWindow):
     def _build_menu_library_tab(self) -> QWidget:
         w = QGroupBox("SPOMEN menu library (github.com/aban-waleed/SPOMEN)")
         lay = QVBoxLayout(w)
-        note = QLabel("Browse menu packs from a local SPOMEN checkout. SPOMEN's library files are "
-                      "third-party and not bundled with this project - clone it yourself "
-                      "(git clone https://github.com/aban-waleed/SPOMEN) and point this at its "
-                      "library/ folder.")
+        note = QLabel("Browse this project's bundled copy of SPOMEN's menu-pack library (included "
+                      "with permission from SPOMEN's author - see library/README.md for where each "
+                      "pack came from). Point Library root at a different checkout instead if you "
+                      "want to browse one, e.g. a newer SPOMEN clone.")
         note.setWordWrap(True)
         note.setObjectName("muted")
         lay.addWidget(note)

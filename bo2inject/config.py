@@ -124,11 +124,14 @@ class Config:
     games: dict[str, GameProfile] = field(default_factory=dict)
     known_issues: list[KnownIssue] = field(default_factory=list)
     payload_dir: str = "~/bo2-payloads"
-    # Local checkout of SPOMEN's (github.com/aban-waleed/SPOMEN) library/
-    # folder, for browsing its bundled menu packs from the GSC tab - see
-    # menu_library.py. Empty by default: SPOMEN's third-party library files
-    # are not bundled with this project.
-    menu_library: str = ""
+    # Menu-pack library browsed from the GSC tab - see menu_library.py.
+    # Defaults to this project's own bundled copy of SPOMEN's
+    # (github.com/aban-waleed/SPOMEN) library/ folder, included with
+    # permission from its author; falls back to "" (picker shows nothing)
+    # if that folder isn't present. Set to a different path to point at
+    # a separate checkout instead.
+    menu_library: str = field(default_factory=lambda: str(PROJECT_ROOT / "library")
+                              if (PROJECT_ROOT / "library").is_dir() else "")
     source: Path | None = None
 
     @property

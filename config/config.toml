@@ -69,12 +69,11 @@ poll_interval = 1.0
 
 [paths]
 payload_dir = "~/bo2-payloads"
-# Local checkout of SPOMEN's (github.com/aban-waleed/SPOMEN) library/
-# folder, to browse its bundled menu packs from the GSC tab. Not bundled
-# with this project (third-party files) - clone it yourself, e.g.:
-#   git clone https://github.com/aban-waleed/SPOMEN ~/SPOMEN
-# then set this to "~/SPOMEN/library". Empty = the picker shows nothing.
-menu_library = ""
+# Menu-pack library browsed from the GSC tab. Left unset here on purpose:
+# bo2inject/config.py's own default already points this at this project's
+# bundled library/ folder (SPOMEN's - github.com/aban-waleed/SPOMEN -
+# menu packs, included with permission) when that folder is present. Set
+# this explicitly only to point at a different checkout instead.
 
 # Game profiles. Title IDs are NOT hard-required: the app also identifies the
 # game by the TITLE field of its PARAM.SFO matching one of `title_match`, and
