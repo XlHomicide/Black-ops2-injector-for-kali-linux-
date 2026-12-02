@@ -728,7 +728,15 @@ class MainWindow(QMainWindow):
             self.card_dbg.set("warn" if st.reachable else "idle", "Not running", "optional for plugin install")
         g = st.game
         state = "ok" if g.running else "warn" if (g.mounted or g.installed or g.title_mismatch) else "bad"
-        self.card_game.set(state, g.status_text, g.title or "")
+        # When the game isn't confirmed running, show the most specific
+        # diagnostic note (e.g. "param.sfo could not be read" or "ps4debug
+        # sees N processes but none named like [...]") directly on the
+        # card - not only in the Console tab - so the actual blocker is
+        # visible without digging through the log.
+        detail = g.title or ""
+        if not g.running and g.notes:
+            detail = (detail + " — " if detail else "") + g.notes[-1]
+        self.card_game.set(state, g.status_text, detail)
         self.lbl_tid.setText(g.title_id or "—")
         self.lbl_title.setText(g.title or "—")
         ver = g.version or "—"

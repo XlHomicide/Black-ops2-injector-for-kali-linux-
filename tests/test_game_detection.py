@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 from bo2inject import config as config_mod
-from bo2inject.game import GameState, _lookup_title_for_id, _matches, detect_process
+from bo2inject.game import GameState, _lookup_title_for_id, _matches, detect_process, detect_via_ftp
 from bo2inject.history import History
 from bo2inject.injector import Injector
 from bo2inject.net.goldhen import GoldHENFTP
@@ -124,6 +124,25 @@ def test_wrong_title_ids_config_with_ftp_fallback_confirms_running(cfg, sim, tmp
     assert st.unconfirmed_pid is None
 
 
+def test_mounted_but_unreadable_param_sfo_notes_why_title_is_blank(cfg, sim, tmp_path):
+    """Reproduces the reported 'game detected but Title/Version/PID stay
+    blank' symptom: the Title ID is matched via the mount directory name
+    itself (so title_id gets populated and 'running' can later be
+    confirmed), but its param.sfo is unreadable - this used to leave
+    Title/Version silently blank with no explanation anywhere. A note must
+    now say exactly why."""
+    for mount in ("patch0", "app0"):
+        sfo_path = sim.root / f"mnt/sandbox/pfsmnt/{TID}-{mount}/sce_sys/param.sfo"
+        assert sfo_path.exists()
+        sfo_path.write_bytes(b"not a real param.sfo")
+    i = Injector(cfg, cfg.games["bo2"], History(tmp_path / "h.jsonl"))
+    with i._ftp() as ftp:
+        st = detect_via_ftp(ftp, cfg.games["bo2"])
+    assert st.mounted and st.title_id == TID
+    assert st.title == "", "title text should stay blank, not be fabricated"
+    assert any("could not be read/parsed" in n for n in st.notes), st.notes
+
+
 def test_blank_seed_state_with_matching_config_still_works(cfg, sim, tmp_path):
     """Sanity check: when the configured title_ids DOES match (the common
     case), detection must keep working exactly as before - this fix must
@@ -145,6 +164,29 @@ def test_game_not_running_is_still_reported_as_not_running(cfg, sim, tmp_path):
     assert st.running is False
     assert st.title_mismatch is False
     assert st.status_text == "Not running"
+    # Regression test for the "game is actually running but the app shows
+    # Not running with zero explanation" report: when ps4debug's process
+    # list has no process named like profile.process_names at all (as
+    # opposed to a process that was found but unconfirmed), a diagnostic
+    # note must name what WAS seen, so this is visible from the Console
+    # tab/status card instead of a bare "Not running".
+    assert any("none named like" in n and "SceShellUI" in n for n in st.notes), st.notes
+
+
+def test_process_list_diagnostic_note_reports_empty_list(cfg, sim, tmp_path):
+    """Same diagnosability guarantee, for the (rarer) case where ps4debug's
+    process list itself comes back with zero entries."""
+    i = Injector(cfg, cfg.games["bo2"], History(tmp_path / "h.jsonl"))
+    state = GameState()
+    with i._dbg() as d:
+        monkeypatch_procs = d.process_list
+        d.process_list = lambda: []
+        try:
+            st = detect_process(d, cfg.games["bo2"], state, ftp_factory=i._ftp)
+        finally:
+            d.process_list = monkeypatch_procs
+    assert st.running is False
+    assert any("came back empty" in n for n in st.notes), st.notes
 
 
 def test_full_probe_confirms_game_even_with_wrong_title_ids_config(cfg, sim, tmp_path):

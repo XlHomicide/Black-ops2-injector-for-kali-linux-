@@ -145,6 +145,10 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
             if meta:
                 st.version = sfo.normalize_version(str(meta.get("APP_VER", "")))
                 st.content_id = str(meta.get("CONTENT_ID", ""))
+            else:
+                st.notes.append(f"{tid} is mounted but its param.sfo could not be read/parsed over FTP "
+                                "(permissions, or a different layout) - Title/Version/PID will show as "
+                                "unknown until ps4debug confirms the running process.")
             return st
     # 2) installed but not mounted
     try:
@@ -168,6 +172,10 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
                 st.version = sfo.normalize_version(str(meta.get("APP_VER", "")))
                 st.version_source = path + " (installed metadata; may show base version)"
                 st.content_id = str(meta.get("CONTENT_ID", ""))
+            else:
+                st.notes.append(f"{tid} is installed but its param.sfo could not be read/parsed over FTP "
+                                "- Title/Version will show as unknown until ps4debug confirms the running "
+                                "process.")
             return st
     return st
 
@@ -214,9 +222,11 @@ def detect_process(dbg: PS4Debug, profile: GameProfile, state: GameState,
         state.running = None
         return state
     names = {n.lower() for n in profile.process_names}
+    matched_any_name = False
     for p in procs:
         if p.name.lower() not in names:
             continue
+        matched_any_name = True
         try:
             info = dbg.process_info(p.pid)
         except PS4DebugError as e:
@@ -263,5 +273,24 @@ def detect_process(dbg: PS4Debug, profile: GameProfile, state: GameState,
             detail += (" which is not in the configured title_ids, and no FTP title text confirmed it "
                       "(game_profile.title_ids may need your region's exact ID; see README)")
         state.notes.append(detail)
+    if not matched_any_name and state.unconfirmed_pid is None:
+        # Nothing on the console even LOOKED like this game (no process
+        # named like profile.process_names) - as opposed to the cases
+        # above where something was found but its Title ID didn't
+        # confirm. Record exactly what ps4debug's process list DID
+        # contain so a real "game not actually running yet" can be told
+        # apart, from this log alone, from "running under an unexpected
+        # process name for this title/firmware" - without guessing.
+        seen = sorted({p.name for p in procs if p.name})
+        if seen:
+            shown = ", ".join(seen[:15]) + (", …" if len(seen) > 15 else "")
+            state.notes.append(
+                f"ps4debug sees {len(procs)} process(es) but none named like "
+                f"{sorted(profile.process_names)} (seen: {shown}) - the game may not be "
+                "running yet, or its main executable has an unexpected name on this "
+                "title/firmware.")
+        else:
+            state.notes.append("ps4debug's process list came back empty (0 processes) - "
+                               "ps4debug may not have full access yet, or no user process is running.")
     state.running, state.pid = False, None
     return state
