@@ -205,6 +205,18 @@ def load(path: Path | None = None) -> Config:
     _fill(cfg.deadops, data.get("deadops"))
     cfg.payload_dir = data.get("paths", {}).get("payload_dir", cfg.payload_dir)
     cfg.menu_library = data.get("paths", {}).get("menu_library", cfg.menu_library)
+    if not cfg.menu_library:
+        # A config.toml saved by an earlier version of this app (before
+        # the library was bundled) always wrote an explicit
+        # menu_library = "" into [paths] - that saved empty string is
+        # indistinguishable from "not configured" and would otherwise
+        # silently and permanently override the bundled-library default
+        # above, since it's present in the file rather than absent from
+        # it. Treat empty the same as absent: fall back to the bundled
+        # copy if it's actually there.
+        bundled = PROJECT_ROOT / "library"
+        if bundled.is_dir():
+            cfg.menu_library = str(bundled)
     for key, g in data.get("games", {}).items():
         cfg.games[key] = _fill(GameProfile(key=key, name=g.get("name", key)), g)
     for ki in data.get("known_issues", []):

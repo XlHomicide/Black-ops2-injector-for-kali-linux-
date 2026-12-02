@@ -293,3 +293,20 @@ def test_config_roundtrip(tmp_path):
     c2 = config_mod.load(out)
     assert c2.console.host == "10.0.0.5"
     assert c2.games["bo2"].title_ids == c.games["bo2"].title_ids
+
+
+def test_stale_empty_menu_library_in_saved_config_still_resolves_to_bundled(tmp_path):
+    """Regression test: a config.toml saved by a version of this app from
+    before the library was bundled always wrote an explicit
+    menu_library = "" into [paths] (config.save()'s [paths] table always
+    writes every field). Loading such a file must not let that stale,
+    explicit empty string permanently override the bundled-library
+    default - it reproduced exactly as reported: the Menu library tab
+    showed "no library root set" and the pre-bundling note text, on a
+    fully pulled, up-to-date checkout, because the user's own saved
+    ~/.config/bo2-injector/config.toml predated the bundling change."""
+    stale = tmp_path / "config.toml"
+    stale.write_text('[paths]\npayload_dir = "~/bo2-payloads"\nmenu_library = ""\n')
+    cfg = config_mod.load(stale)
+    assert cfg.menu_library, "must not stay empty when the bundled library/ folder actually exists"
+    assert cfg.menu_library == str(config_mod.PROJECT_ROOT / "library")
