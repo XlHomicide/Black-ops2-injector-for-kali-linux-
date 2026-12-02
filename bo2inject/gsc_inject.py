@@ -587,6 +587,45 @@ class GscInjector:
         except OSError as e:
             log.warning("could not save restore record: %s", e)
 
+    def _verify_patched(self, d: PS4Debug, pid: int, maps: list[MapEntry], asset: ScriptAsset,
+                       new_buffer: int, new_size: int) -> bool:
+        """Confirm a patch actually took effect by re-reading exactly the
+        two fields it touched (buf_off, len_off) and confirming the new
+        buffer is still live T6 GSC data - WITHOUT re-running the full
+        discovery algorithm's name-pointer check.
+
+        That check is appropriate during locate()'s own scan-based
+        search (name_off there is literally what was just found and
+        validated), but asset.address/name_off hasn't moved and nothing
+        this method touches could change it, so re-deriving it here adds
+        no real safety - and for an asset found via the DB_FindXAssetHeader
+        RPC path (_find_via_db_lookup()), it actively breaks correct
+        patches: that path trusts the ENGINE's own lookup for identity by
+        design (exactly like SPOMEN does) and never independently confirms
+        a literal name pointer at offset 0, so insisting on one here could
+        reject a successful, correct patch and roll it back for no real
+        reason. SPOMEN's own post-patch check (InjectorEngine.cs's Inject())
+        is even lighter - it only re-reads the size field it just wrote;
+        this also re-confirms the buffer pointer and live magic, which is
+        strictly more evidence, without that unrelated assumption bundled
+        into it.
+        """
+        try:
+            raw = d.read_memory(pid, asset.address, 64)
+        except PS4DebugError:
+            return False
+        buf = _q(raw, asset.buf_off)
+        size = _d(raw, asset.len_off)
+        if buf != new_buffer or size != new_size:
+            return False
+        if not self._readable(maps, buf, gsc.HEADER_SIZE):
+            return False
+        try:
+            head = d.read_memory(pid, buf, gsc.HEADER_SIZE)
+        except PS4DebugError:
+            return False
+        return head.startswith(gsc.MAGIC)
+
     def inject(self, script: bytes, script_name: str, progress: Progress) -> str:
         info = gsc.parse(script)
         if not info.ok:
@@ -627,8 +666,7 @@ class GscInjector:
                 struct.pack_into("<Q", new_span, asset.buf_off - lo, addr)
                 d.write_memory(pid, asset.address + lo, bytes(new_span))
                 check_maps = d.process_maps(pid)
-                after = self.validate_at(d, pid, check_maps, asset.address, target)
-                if not after or after.buffer != addr or after.length != size:
+                if not self._verify_patched(d, pid, check_maps, asset, addr, size):
                     d.write_memory(pid, asset.address + lo, original_span)  # roll back
                     raise GscInjectError("asset did not validate after patching; original pointer restored")
                 if previous is not None:

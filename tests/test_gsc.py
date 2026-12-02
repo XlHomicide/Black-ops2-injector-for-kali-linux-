@@ -110,6 +110,50 @@ def test_locate_uses_db_lookup_when_available(cfg, tmp_path, sim):
     assert any("DB_FindXAssetHeader" in n for n in a.notes), a.notes
 
 
+def test_inject_succeeds_for_db_lookup_asset_with_no_real_name_pointer(cfg, tmp_path, sim):
+    """Regression test for "asset did not validate after patching:
+    original pointer restored" when the asset was actually located via
+    the DB_FindXAssetHeader RPC path. That path trusts the ENGINE's own
+    lookup for identity (exactly like SPOMEN does) and never confirms a
+    literal, independently-readable name pointer at offset 0 of the
+    record - only the buffer pointer (+16) and size (+8) are ever
+    established as real. The old code's post-patch check called the
+    full validate_at(), which re-demands a valid name pointer regardless
+    of how the asset was found - for a record whose offset-0 field is
+    NOT a real pointer (plausible: T6/arc engines resolve assets by hash,
+    per gsc-tool's own engine docs, not by a literal name string pointer
+    sitting in this record), that check would fail even though the patch
+    itself was completely correct, rolling back a successful injection
+    and reporting exactly the observed failure.
+
+    This builds such a record (offset 0 = 0xDEADBEEF, NOT a readable
+    pointer - deliberately not NULL, so a bug that merely special-cased
+    NULL wouldn't be caught either) and confirms inject() now succeeds.
+    """
+    target = cfg.gsc.target_script
+    sig_addr = 0x500000 + 0x1000
+    rel = 0x1234
+    blob = b"\xBF\x31\x00\x00\x00" + b"\x90" * 10 + b"\xE8" + struct.pack("<i", rel) + b"\x90" * 5 + b"\x48\x8B\x40\x10"
+    assert sim.mem.write(sig_addr, blob)
+
+    record_addr = 0x200000000 + 0x390000
+    buf_addr = 0x300000000 + 0x190000
+    stock = build_t6(seed=42)
+    assert sim.mem.write(buf_addr, stock)
+    assert sim.mem.write(record_addr, struct.pack("<QIIQ", 0xDEADBEEF, len(stock), 0, buf_addr))
+    sim.db_records[target.encode() + b"\0"] = record_addr
+
+    g = gi(cfg, tmp_path)
+    mine = build_t6(body_len=0x500, seed=43)
+    msg = g.inject(mine, "menu.gsc", noop)
+    assert "VERIFIED" in msg, msg
+    raw = sim.mem.read(record_addr, 32)
+    new_buf = struct.unpack_from("<Q", raw, 16)[0]
+    new_size = struct.unpack_from("<I", raw, 8)[0]
+    assert new_size == len(mine)
+    assert sim.mem.read(new_buf, len(mine)) == mine
+
+
 def test_locate_falls_back_to_scan_when_db_lookup_unavailable(cfg, tmp_path, sim):
     """With no signature present anywhere (the ordinary case for every
     other test in this file, run with use_db_lookup now defaulting True),
