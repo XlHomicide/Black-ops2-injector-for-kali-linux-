@@ -99,8 +99,17 @@ class GoldHENFTP:
                 pass
         self._ftp = None
 
+    @property
+    def connected(self) -> bool:
+        return self._ftp is not None
+
     def __enter__(self) -> "GoldHENFTP":
-        self.connect()
+        # See PS4Debug.__enter__ for why this must not reconnect when the
+        # caller already holds an open connection from a factory such as
+        # Injector._ftp(): every `with self._ftp() as f:` in the app used
+        # to open and immediately orphan a second FTP session otherwise.
+        if not self.connected:
+            self.connect()
         return self
 
     def __exit__(self, *exc) -> None:

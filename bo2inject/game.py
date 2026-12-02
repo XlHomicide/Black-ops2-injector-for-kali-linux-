@@ -12,11 +12,31 @@ Two independent sources, used in this order of authority:
        /system_data/priv/appmeta/<TID>/param.sfo   installed game metadata
      A mounted -app0 directory is strong evidence the game is running, but
      it is reported as "mounted (FTP)" rather than as a verified process.
+
+detect_process() confirmation policy
+-------------------------------------
+A process named like one of `profile.process_names` (e.g. "eboot.bin", the
+generic PS4 convention for a game's main executable - not BO2-specific)
+proves only that *some* game is running, not that it is Black Ops II: the
+console could be running something else entirely, and GscInjector/ELF
+injection write into that PID's memory, so this must never be assumed. The
+process's own CMD_PROC_INFO Title ID is the ground truth for *which* game
+it is; it is matched against `profile.title_ids`/`title_match` the same way
+detect_via_ftp() already does, with the SAME two chances to confirm: an
+exact Title ID hit, or (since `profile.title_ids` is a configured,
+possibly-incomplete list - see README's "community-reported, not confirmed
+for all regions") a title-text match looked up for that *specific* Title
+ID over FTP, using the exact same PARAM.SFO paths above, not a new
+endpoint. If that still doesn't confirm it as Black Ops II, `running` is
+left False (never guessed True) but the distinct reason - what WAS found,
+and why it wasn't accepted - is recorded in `unconfirmed_*` fields/notes,
+instead of the earlier, less informative plain "not running".
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .config import GameProfile
 from .formats import sfo
@@ -41,12 +61,23 @@ class GameState:
     mounted: bool = False  # FTP evidence
     running: bool | None = None  # None = could not be determined (no ps4debug)
     pid: int | None = None
+    # Set when ps4debug found a process matching profile.process_names (hard
+    # proof something is running) but its Title ID could not be confirmed as
+    # this profile's game - distinct from "no such process at all".
+    unconfirmed_pid: int | None = None
+    unconfirmed_title_id: str = ""
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def title_mismatch(self) -> bool:
+        return self.unconfirmed_pid is not None
 
     @property
     def status_text(self) -> str:
         if self.running:
             return f"Running (PID {self.pid})"
+        if self.title_mismatch:
+            return f"Title/version mismatch (PID {self.unconfirmed_pid}, Title ID {self.unconfirmed_title_id or 'unknown'})"
         if self.running is None and self.mounted:
             return "Mounted - probably running (ps4debug needed to confirm)"
         if self.running is False:
@@ -56,8 +87,13 @@ class GameState:
         return "Not found"
 
 
+def _norm_id(title_id: str) -> str:
+    return (title_id or "").strip().upper()
+
+
 def _matches(profile: GameProfile, title_id: str, title: str) -> bool:
-    if title_id and title_id.upper() in (t.upper() for t in profile.title_ids):
+    tid = _norm_id(title_id)
+    if tid and tid in {_norm_id(t) for t in profile.title_ids}:
         return True
     tl = (title or "").lower()
     return any(m.lower() in tl for m in profile.title_match)
@@ -136,8 +172,41 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
     return st
 
 
-def detect_process(dbg: PS4Debug, profile: GameProfile, state: GameState) -> GameState:
-    """Refine `state` with ps4debug: confirms running + PID + Title ID."""
+def _lookup_title_for_id(ftp: GoldHENFTP, tid: str) -> tuple[str, str, str]:
+    """On-demand confirmation for a Title ID ps4debug reported, using the
+    exact same PARAM.SFO paths detect_via_ftp() already uses - not a new
+    endpoint. Returns (title, version, source_path); any of these may be
+    empty if the lookup didn't find/parse a param.sfo."""
+    for path in (f"{PFSMNT}/{tid}-patch0/sce_sys/param.sfo", f"{PFSMNT}/{tid}-app0/sce_sys/param.sfo",
+                f"{APPMETA}/{tid}/param.sfo"):
+        meta = _read_sfo(ftp, path)
+        if meta:
+            return (str(meta.get("TITLE", "")), sfo.normalize_version(str(meta.get("APP_VER", ""))), path)
+    return "", "", ""
+
+
+def detect_process(dbg: PS4Debug, profile: GameProfile, state: GameState,
+                   ftp_factory: Callable[[], GoldHENFTP] | None = None) -> GameState:
+    """Refine `state` with ps4debug: confirms running + PID + Title ID.
+
+    A process matching profile.process_names is hard proof SOME game is
+    running, but never proof it is this profile's game - see this module's
+    docstring. Confirmation is attempted in order: (1) the live Title ID
+    against profile.title_ids (normalized; GoldHEN/PS4 title IDs are
+    case-insensitive and this comparison no longer requires them to also
+    already be byte-identical to whatever `state` happened to carry in),
+    (2) if `state` already has a title string for that same ID (from an
+    earlier detect_via_ftp() call), profile.title_match against it, (3) if
+    still unconfirmed and `ftp_factory` is given, one targeted, on-demand
+    param.sfo lookup for THIS SPECIFIC Title ID (not a repeat of the
+    general scan), so an incomplete/wrong-region `title_ids` config entry
+    does not silently read as "not running" when the FTP title text would
+    in fact confirm it. If nothing confirms it, `running` stays False (an
+    unconfirmed process is never assumed to be this game) but what WAS
+    found is recorded in unconfirmed_pid/unconfirmed_title_id/notes so the
+    UI can show a specific "Title/version mismatch", not just "Not
+    running".
+    """
     try:
         procs = dbg.process_list()
     except PS4DebugError as e:
@@ -153,13 +222,46 @@ def detect_process(dbg: PS4Debug, profile: GameProfile, state: GameState) -> Gam
         except PS4DebugError as e:
             state.notes.append(f"PROC_INFO {p.pid} failed: {e}")
             continue
-        if _matches(profile, info.title_id, state.title if info.title_id == state.title_id else ""):
+        same_id = _norm_id(info.title_id) == _norm_id(state.title_id)
+        confirmed = _matches(profile, info.title_id, state.title if same_id else "")
+        lookup_source = ""
+        if not confirmed and ftp_factory is not None and _norm_id(info.title_id):
+            title = version = ""
+            try:
+                ftp2 = ftp_factory()  # already connected, like Injector._ftp()/_dbg()
+            except GoldHENError as e:
+                state.notes.append(f"could not confirm Title ID {info.title_id} over FTP: {e}")
+            else:
+                try:
+                    title, version, lookup_source = _lookup_title_for_id(ftp2, _norm_id(info.title_id))
+                except GoldHENError as e:
+                    state.notes.append(f"could not confirm Title ID {info.title_id} over FTP: {e}")
+                finally:
+                    ftp2.close()
+            if title:
+                confirmed = _matches(profile, info.title_id, title)
+                if confirmed:
+                    state.title, state.version, state.version_source = title, version, lookup_source
+        if confirmed:
             state.running, state.pid = True, p.pid
-            if state.title_id and info.title_id and state.title_id != info.title_id:
+            if state.title_id and info.title_id and _norm_id(state.title_id) != _norm_id(info.title_id):
                 state.notes.append(f"FTP saw {state.title_id} but running process is {info.title_id}")
             state.title_id = info.title_id or state.title_id
             state.content_id = info.content_id or state.content_id
             state.installed = True
+            state.unconfirmed_pid, state.unconfirmed_title_id = None, ""
             return state
+        # Keep looking (another process might match), but remember the best
+        # "found but unconfirmed" candidate so a mismatch is reported
+        # distinctly from "no such process at all" if nothing else confirms.
+        if state.unconfirmed_pid is None:
+            state.unconfirmed_pid, state.unconfirmed_title_id = p.pid, info.title_id
+        detail = f"process '{p.name}' (PID {p.pid}) has Title ID {info.title_id or 'unknown'}"
+        if lookup_source:
+            detail += f" ({lookup_source} did not match profile title_match/title_ids)"
+        else:
+            detail += (" which is not in the configured title_ids, and no FTP title text confirmed it "
+                      "(game_profile.title_ids may need your region's exact ID; see README)")
+        state.notes.append(detail)
     state.running, state.pid = False, None
     return state

@@ -138,5 +138,13 @@ class DeadOpsTransfer:
             time.sleep(self.d.poll_interval)
 
         result = TransferResult(remote, len(data), digest, new_lines, verified, detail)
-        progress(100, ("VERIFIED: " if verified else "NOT VERIFIED: ") + detail)
+        # Deliberately NOT worded "VERIFIED": this is DeadOps' own self-
+        # reported log line, not something this project independently
+        # confirmed (unlike the direct-patch method, which re-reads the
+        # actual game struct it wrote). DeadOps itself is unverified on
+        # this firmware/GoldHEN/game version - see README - so even a
+        # "loaded" log line only means the file transfer and DeadOps'
+        # documented logging behaved as expected, not that the script is
+        # confirmed working in-game.
+        progress(100, ("DeadOps reported success: " if verified else "NOT CONFIRMED: ") + detail)
         return result

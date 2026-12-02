@@ -91,6 +91,26 @@ class Injector:
         d.connect()
         return d
 
+    def _seed_game_state(self) -> GameState:
+        """Best-effort FTP-based starting point for detect_process(), reused
+        by verify_plugin_loaded()/inject_elf() so they benefit from the same
+        title/version lookup probe() already does, instead of handing
+        detect_process() a blank GameState(). Never raises: any failure here
+        just means detect_process() falls back to its own on-demand,
+        per-Title-ID FTP lookup (see game.py) when it needs confirmation."""
+        try:
+            if not goldhen.port_open(self.host, self.cfg.console.ftp_port, timeout=min(self.cfg.console.timeout, 2.0)):
+                return GameState()
+            ftp = self._ftp()
+        except (InjectError, GoldHENError):
+            return GameState()
+        try:
+            return detect_via_ftp(ftp, self.profile)
+        except GoldHENError:
+            return GameState()
+        finally:
+            ftp.close()
+
     def _notify(self, msg: str) -> None:
         if not self.cfg.ps4debug.notify:
             return
@@ -167,7 +187,7 @@ class Injector:
             try:
                 with self._dbg() as d:
                     st.ps4debug_version = d.version() or "unknown"
-                    st.game = detect_process(d, self.profile, st.game)
+                    st.game = detect_process(d, self.profile, st.game, ftp_factory=self._ftp)
             except PS4DebugError as e:
                 st.errors.append(f"ps4debug: {e}")
         progress(100, "Status updated")
@@ -261,9 +281,11 @@ class Injector:
         progress(20, "Connecting to ps4debug")
         try:
             with self._dbg() as d:
-                game = detect_process(d, self.profile, GameState(title_id=""))
+                game = detect_process(d, self.profile, self._seed_game_state(), ftp_factory=self._ftp)
                 if not game.running:
-                    return False, "Black Ops II is not running (start it on the console, then verify)"
+                    reason = (f" ({game.status_text}: {game.notes[-1]})" if game.title_mismatch and game.notes
+                             else "")
+                    return False, f"Black Ops II is not running (start it on the console, then verify){reason}"
                 progress(60, f"Reading memory maps of PID {game.pid}")
                 maps = d.process_maps(game.pid)
         except PS4DebugError as e:
@@ -320,9 +342,10 @@ class Injector:
         try:
             with self._dbg() as d:
                 progress(10, "Locating game process")
-                game = detect_process(d, self.profile, GameState())
+                game = detect_process(d, self.profile, self._seed_game_state(), ftp_factory=self._ftp)
                 if not game.running or game.pid is None:
-                    raise InjectError("Black Ops II is not running")
+                    reason = f" ({game.status_text}: {game.notes[-1]})" if game.title_mismatch and game.notes else ""
+                    raise InjectError(f"Black Ops II is not running{reason}")
                 before = d.process_maps(game.pid)
                 progress(35, f"PID {game.pid}: {len(before)} regions before load; sending ELF ({len(data):,} bytes)")
                 d.load_elf(game.pid, data)

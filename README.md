@@ -154,11 +154,57 @@ method can be added later without touching either.
 ### Method 1: Direct memory patch (ps4debug) - recommended
 
 **Requirements:** GoldHEN, plus ps4debug loaded through the app. The "payload" that does the work
-on the console is ps4debug, sent over GoldHEN's BinLoader. For source files you also need the
-[gsc-tool](https://github.com/xensik/gsc-tool) compiler on your PATH. Build it from source on Linux
-(`premake5 gmake && make`). If it isn't on PATH, set its path directly in the **Compiler** field on
-the GSC tab (or **Browse…** to it) - no need to edit the config file by hand. The app resolves it
-once and caches the result, so the GSC tab's status line updates immediately when you change it.
+on the console is ps4debug, sent over GoldHEN's BinLoader. For source `.gsc` files you also need
+the [gsc-tool](https://github.com/xensik/gsc-tool) compiler; an already-compiled `.gscbin`/`.gsc`
+doesn't need it at all.
+
+#### Building gsc-tool on Kali Linux
+
+gsc-tool ships no Linux binaries; its own documented build is from source via
+[premake5](https://premake.github.io). **premake5 is not a Debian/Kali apt package** (only the
+incompatible, older `premake4` is, which cannot generate gsc-tool's build - confirmed by checking
+package availability directly rather than assuming apt has it); get the real premake5 binary from
+its official downloads page:
+
+```bash
+sudo apt install -y build-essential git unzip
+curl -LO https://github.com/premake/premake-core/releases/download/v5.0.0-beta2/premake-5.0.0-beta2-linux.tar.gz
+tar xf premake-5.0.0-beta2-linux.tar.gz
+sudo install -m 755 premake5 /usr/local/bin/premake5
+
+git clone https://github.com/xensik/gsc-tool.git
+cd gsc-tool
+git submodule update --init --recursive
+premake5 gmake
+make config=release -j"$(nproc)"
+```
+
+Check [premake.github.io/download](https://premake.github.io/download) for the current release
+version/filename if the URL above has moved - do not substitute an unrelated build tool for
+premake5, and do not run a downloaded script/installer from a source other than premake's own
+GitHub releases. The resulting gsc-tool binary is at `build/bin/x64/Release/gsc-tool` (the exact
+subpath can vary by premake5/toolchain version - check `build/bin/` if that path isn't there).
+
+#### Setting the compiler path in the app
+
+In the GSC tab's **Compiler** field, either type a bare command (resolved via `PATH`, e.g. if you
+put `gsc-tool` somewhere on it) or paste/**Browse…** to the full binary path above. The app does
+not just check that the file exists - every time you change this field it actually **executes the
+binary with `--version`** and reports exactly one of:
+* `Found: <path> [runs: <first line of output>]` - it works.
+* `<path> exists but is not executable (run: chmod +x '<path>')` - fix the permission with the
+  exact command shown.
+* `<path> is missing a shared library it needs: <libname.so>` - a real, parsed linker error (not
+  guessed); rebuild gsc-tool's dependencies or install that library.
+* `<path> could not be executed by the OS: ...` - e.g. a binary built for the wrong CPU
+  architecture, or a script with a broken `#!` line.
+* not found at all - check the path, or that the build above actually produced a binary.
+
+The path you set is saved to `~/.config/bo2-injector/config.toml`'s `[gsc] compiler` as soon as you
+change it, exactly like every other setting in this app. Paths containing spaces work correctly:
+the app never builds a shell command by concatenating paths together - the compiler and your
+script's path are always passed as separate argument list entries to the OS, never through a
+shell, so spaces or unusual characters in either path cannot break or inject into the command.
 
 1. Load ps4debug and start BO2. Go to the **main menu or a pre-game lobby** (a multiplayer fastfile
    must be loaded so the script asset is in memory).

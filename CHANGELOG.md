@@ -3,6 +3,112 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## Fix: BO2 reported "Not running" while genuinely running; GSC compiler validation; GSC confirmation dialog
+
+### Root cause 1 (primary): detect_process() required an exact Title ID match with no fallback
+
+`game.py`'s `detect_process()` only accepted a running `eboot.bin` process as "Black Ops II" if
+its live Title ID exactly matched `profile.title_ids` (a static, community-sourced, single-entry
+config list the README itself already called "not confirmed for all regions") OR a title string
+the caller happened to already have - and **3 of its 4 call sites** (`verify_plugin_loaded()`,
+`inject_elf()`, `GscInjector._game()`) passed a blank `GameState()`, so for those, only the exact
+ID-list match could ever succeed. A genuinely-running BO2 whose real Title ID isn't in that list
+(exactly the scenario the README already flags as possible) was silently reported as "Not
+running", with no information about what was actually found.
+
+**Fix** (`bo2inject/game.py`, `bo2inject/injector.py`, `bo2inject/gsc_inject.py`): when the static
+list doesn't match, `detect_process()` now performs one targeted, on-demand PARAM.SFO lookup for
+the *specific* Title ID the live process reported - reusing the exact same paths
+`detect_via_ftp()` already uses, not a new endpoint - and confirms via title text
+(`profile.title_match`) instead of giving up. The 3 call sites that passed a blank state now seed
+it via a new `Injector._seed_game_state()`/`GscInjector._seed_game_state()` helper that runs the
+existing `detect_via_ftp()` first. When nothing can confirm the process, `GameState` now carries
+`unconfirmed_pid`/`unconfirmed_title_id` and a `title_mismatch` property, and `status_text` reports
+a distinct `"Title/version mismatch (PID X, Title ID Y)"` instead of a plain, uninformative "Not
+running" - these are also logged via the existing `notes` mechanism (already surfaced in the GUI's
+Console tab). The Title ID equality check used while confirming is now case/whitespace-normalized.
+**Verified by test, not assumption**: `tests/test_game_detection.py` reproduces the exact bug
+(wrong `title_ids` config + no FTP = reported mismatch) and the fix (same wrong config + FTP
+available = confirmed running) against the real `detect_via_ftp()`/`detect_process()` code and the
+project's simulated console - 11 new tests. A full `Injector.probe()` run and a real (offscreen)
+GUI run were also used to confirm the Title ID card and "Running" status update correctly end to
+end with a deliberately wrong `title_ids` config.
+
+### Root cause 2 (contributing): every ps4debug/FTP operation opened and silently dropped a second connection
+
+`PS4Debug.__enter__`/`GoldHENFTP.__enter__` unconditionally called `connect()`, but every call site
+in the app already obtained an already-connected object from `Injector._dbg()`/`_ftp()` before
+using it in a `with` block - so **every single `with self._dbg() as d:` or `with self._ftp() as
+f:` in the entire codebase (14 call sites) opened a second TCP/FTP session and overwrote the
+reference to the first, without ever sending ps4debug's own polite `CMD_CONSOLE_END` disconnect**.
+This is unnecessary connection churn and an ungraceful first disconnect on every single ps4debug
+or FTP operation the app performs, including the probe that runs via the auto-refresh timer every
+~10 seconds - a plausible aggravating factor behind this session's and the previous session's
+reported connection flakiness (`net/ps4debug.py`, `net/goldhen.py`).
+
+**Fix**: `__enter__` on both classes is now idempotent - it only connects if not already connected
+- fixing all 14 call sites at once with no change needed at any of them. 2 new regression tests
+confirm a `with` block on an already-connected object reuses the same socket/FTP session.
+
+### GSC compiler setup (Task 2): validated execution, not just file existence
+
+`find_compiler()` only checked that a file existed at the configured path - a file that exists but
+isn't executable, is built for the wrong architecture, or is missing a runtime shared library
+would be reported as "Found" and only fail later, confusingly, during an actual compile.
+
+**Fix** (`bo2inject/gsc_compiler.py`): new `check_compiler()` actually executes the resolved binary
+with `--version` (gsc-tool's own documented flag) in an isolated temp directory (so a
+misbehaving/misconfigured binary can't write stray files into the app's working directory - this
+was caught by this session's own test run leaving a `compiled/` directory in the repo, now fixed)
+and classifies the result: not found / not executable (`chmod +x` command given verbatim) / a
+parsed, real "missing shared library" linker error / an OS-level exec failure (wrong
+architecture, broken shebang) / runs. No exit code or output format beyond "the OS could execute
+it" is assumed, since gsc-tool's argument-parsing internals aren't part of what this project has
+verified. The GUI's Compiler field now calls this (cached, so `_update_buttons()` - called many
+times per second during an operation - still never re-executes anything) instead of a bare
+file-exists check. README's build section is completed with the full, individually-verified Kali
+build steps (confirmed `premake5` is **not** an apt package on Debian/Kali - only the incompatible
+older `premake4` is - so the real premake5 release binary URL is used instead; both that URL and a
+gsc-tool release asset were verified to actually resolve before being written down). 11 new tests
+cover discovery, each classified failure mode (including a real glibc "error while loading shared
+libraries" string), and paths containing spaces for both `check_compiler()` and `compile_source()`
+(`tests/test_gsc_compiler.py`) - argv has always been passed as a list, never a concatenated shell
+string, so this was mostly a verification of existing behavior.
+
+### GSC safety (Task 3): explicit Title ID/version confirmation before injection
+
+The GSC inject/transfer confirmation dialogs asked the user to confirm the script and target
+*asset name*, but never showed the console's actual detected Title ID/version - so confirming
+could not actually mean "I've checked this matches my game," and gave no warning at all when
+detection hadn't found anything. A new `_detected_game_line()` is included in both the direct-patch
+and DeadOps confirmation dialogs, showing the live detected Title ID/version or an explicit "⚠ NOT
+DETECTED" warning, and flagging a title/version mismatch distinctly. DeadOps' progress/result
+message no longer says bare `"VERIFIED:"` for a transfer - that word is reserved in this codebase
+for independently-confirmed facts (a re-read memory write, a found execution beacon); DeadOps'
+result is *its own* self-reported log line, which this project cannot independently confirm (its
+compatibility with this firmware/GoldHEN/game version is undocumented upstream), so it's now
+worded `"DeadOps reported success: ..."` / `"NOT CONFIRMED: ..."` instead. Audited every other
+`"VERIFIED"` string in the codebase: each already refers to an independently re-checked fact (a
+memory re-read, a new executable region, a found beacon, a mapped module) rather than "compiled" or
+"a button was clicked" - no changes needed there. Confirmed (by reading the code, not assuming):
+GSC injection is never auto-triggered after a compile or transfer completes (`on_gsc_inject()` is
+only ever called from its own button's `clicked` signal); dependency checks (`goldhen_ok`/
+`ps4debug_ok`/`deadops_ok`) are always sourced from live `ConsoleStatus`, never hardcoded to bypass
+a check.
+
+**Note on a requirement conflict, not silently resolved either way:** this task's brief says "Keep
+the existing offline/private-match warning and confirmation", but a previous session explicitly
+removed that exact GSC-tab checkbox at this project's owner's own direct request (replacing it with
+an always-on note, so there is nothing left to "keep" there specifically). It has **not** been
+reinstated here, to avoid silently reversing an explicit prior decision; see this session's final
+report for the owner to decide explicitly.
+
+### Tests
+
+96 tests pass (85 existing + 11 new in `tests/test_game_detection.py` + 11 new in
+`tests/test_gsc_compiler.py`, with one existing GUI test updated for the `find_compiler` ->
+`check_compiler` rename). No changes were committed or pushed as part of this session.
+
 ## Fix: BinLoader "Connection refused" despite being enabled on the console
 
 **Root cause (found by tracing UI → `Injector.load_ps4debug` → `net.goldhen.send_payload` →

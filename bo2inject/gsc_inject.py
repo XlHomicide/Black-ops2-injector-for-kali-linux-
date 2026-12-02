@@ -41,8 +41,9 @@ from typing import Callable
 
 from . import config as config_mod
 from .formats import gsc
-from .game import GameState, detect_process
+from .game import GameState, detect_process, detect_via_ftp
 from .gsc_scripts import find_beacon_nonce
+from .net.goldhen import GoldHENError, GoldHENFTP
 from .net.ps4debug import PROT_EXEC, PROT_READ, MapEntry, PS4Debug, PS4DebugError
 
 log = logging.getLogger(__name__)
@@ -108,11 +109,12 @@ def _d(b: bytes, off: int) -> int:
 
 class GscInjector:
     def __init__(self, cfg: config_mod.Config, profile, dbg_factory: Callable[[], PS4Debug], history,
-                 cancel: threading.Event | None = None):
+                 cancel: threading.Event | None = None, ftp_factory: Callable[[], GoldHENFTP] | None = None):
         self.cfg = cfg
         self.g = cfg.gsc
         self.profile = profile
         self._dbg = dbg_factory
+        self._ftp = ftp_factory
         self.history = history
         self.cancel = cancel or threading.Event()
         self.restore_file = config_mod.STATE_DIR / "gsc_restore.json"
@@ -122,10 +124,31 @@ class GscInjector:
         if self.cancel.is_set():
             raise Cancelled("cancelled by user")
 
+    def _seed_game_state(self) -> GameState:
+        """Best-effort FTP seed for detect_process(), mirroring
+        Injector._seed_game_state(); never raises. Without ftp_factory (not
+        every caller supplies one - see tests), falls back to the old
+        blank-state behavior, which detect_process() still handles safely
+        via its own on-demand per-Title-ID FTP lookup when ftp_factory is
+        also given to it."""
+        if self._ftp is None:
+            return GameState()
+        try:
+            ftp = self._ftp()
+        except GoldHENError:
+            return GameState()
+        try:
+            return detect_via_ftp(ftp, self.profile)
+        except GoldHENError:
+            return GameState()
+        finally:
+            ftp.close()
+
     def _game(self, d: PS4Debug) -> GameState:
-        st = detect_process(d, self.profile, GameState())
+        st = detect_process(d, self.profile, self._seed_game_state(), ftp_factory=self._ftp)
         if not st.running or st.pid is None:
-            raise GscInjectError("Black Ops II is not running (ps4debug sees no BO2 eboot.bin process)")
+            reason = f" - {st.status_text}: {st.notes[-1]}" if st.title_mismatch and st.notes else ""
+            raise GscInjectError(f"Black Ops II is not running (ps4debug sees no confirmed BO2 eboot.bin process){reason}")
         return st
 
     def _regions(self, maps: list[MapEntry]) -> list[MapEntry]:

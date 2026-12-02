@@ -139,7 +139,15 @@ class PS4Debug:
             self._sock = None
 
     def __enter__(self) -> "PS4Debug":
-        self.connect()
+        # Callers that already hold an open PS4Debug from a factory such as
+        # Injector._dbg() (which connects before returning it) and then use
+        # it in a `with` block must not reconnect here: doing so used to
+        # open a second TCP socket on every single `with self._dbg() as d:`
+        # across the app and silently drop the reference to the first one
+        # (never sending CMD_CONSOLE_END, an ungraceful disconnect) instead
+        # of reusing the one connection that was already made.
+        if not self.connected:
+            self.connect()
         return self
 
     def __exit__(self, *exc) -> None:

@@ -175,18 +175,18 @@ def test_gsc_file_table_selection_survives_refresh(qapp, cfg, sim, tmp_path):
 
 def test_gsc_compiler_path_cached_not_reprobed(qapp, cfg, monkeypatch):
     """_update_buttons() is called very frequently (every progress tick); it
-    must use the cached compiler path, not call find_compiler() (a
-    filesystem/PATH lookup) every time."""
+    must use the cached compiler path, not call check_compiler() (which
+    actually executes the binary) every time."""
     win = MainWindow(cfg)
     try:
         calls = []
         import bo2inject.gui.app as app_mod
-        real = app_mod.find_compiler
-        monkeypatch.setattr(app_mod, "find_compiler", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+        real = app_mod.check_compiler
+        monkeypatch.setattr(app_mod, "check_compiler", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
         calls.clear()
         for _ in range(20):
             win._update_buttons()
-        assert len(calls) == 0, f"find_compiler() was called {len(calls)} times from _update_buttons()"
+        assert len(calls) == 0, f"check_compiler() was called {len(calls)} times from _update_buttons()"
     finally:
         win.close()
 

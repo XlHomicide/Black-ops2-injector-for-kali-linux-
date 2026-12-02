@@ -11,6 +11,8 @@ private temp directory and take whichever new file starts with the T6 magic.
 """
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +20,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .formats import gsc
+
+VERSION_CHECK_TIMEOUT = 5.0
+# Real, well-known glibc dynamic-linker error text (ld.so), not invented:
+# this is what `ld-linux` prints on both a missing shared library and an
+# unresolved symbol inside one, so both are reported the same way.
+_MISSING_SO_RE = re.compile(r"error while loading shared libraries: ([^\s:]+)")
 
 
 class CompileError(Exception):
@@ -31,11 +39,68 @@ class CompileResult:
     log: str
 
 
+@dataclass
+class CompilerCheck:
+    """Result of actually trying to run a compiler, not just locating a
+    file. `ok=True` means the OS executed it and it produced output
+    consistent with a working CLI tool - never asserted from the file's
+    existence or executable bit alone."""
+    ok: bool
+    path: str | None
+    detail: str
+
+
 def find_compiler(cmd: str) -> str | None:
     p = Path(cmd).expanduser()
     if p.is_file():
         return str(p)
     return shutil.which(cmd)
+
+
+def check_compiler(cmd: str, timeout: float = VERSION_CHECK_TIMEOUT) -> CompilerCheck:
+    """Resolve `cmd` and verify it can actually be executed, distinguishing
+    "not found" from "found but not executable" from "found but a missing
+    shared library/dependency prevents it from running" from "runs" -
+    rather than reporting a bare file-exists check as success. gsc-tool's
+    own documented flags list "-v, --version" (see README), so that is what
+    is invoked; no exit code or output format beyond "the process started
+    and the OS was able to exec it" is assumed, since gsc-tool's argument
+    parser internals are not part of what this project has verified.
+
+    argv is always a list passed straight to subprocess.run (never
+    shell=True, never a concatenated string), so spaces or shell
+    metacharacters anywhere in `cmd`'s path are inert - this also holds for
+    compile_source() below.
+    """
+    exe = find_compiler(cmd)
+    if not exe:
+        return CompilerCheck(False, None, f"'{cmd}' is not a file and was not found on PATH")
+    exe_path = Path(exe)
+    if not os.access(exe_path, os.X_OK):
+        return CompilerCheck(False, exe, f"{exe} exists but is not executable (run: chmod +x {exe!r})")
+    try:
+        # cwd is a disposable temp dir, never the app's/user's working
+        # directory: a tool that doesn't recognise --version and falls
+        # through to default behavior could otherwise write stray output
+        # wherever this process happened to be running from.
+        with tempfile.TemporaryDirectory(prefix="bo2gsc-check-") as cwd:
+            proc = subprocess.run([exe, "--version"], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except PermissionError as e:
+        return CompilerCheck(False, exe, f"{exe} could not be executed (permission denied): {e}")
+    except OSError as e:
+        # e.g. "[Errno 8] Exec format error" for a binary built for the
+        # wrong architecture, or a script with no/a broken shebang line
+        return CompilerCheck(False, exe, f"{exe} could not be executed by the OS: {e}")
+    except subprocess.TimeoutExpired:
+        return CompilerCheck(False, exe, f"{exe} did not exit within {timeout:.0f}s (may be waiting on stdin)")
+    combined = (proc.stdout + proc.stderr)
+    missing_so = _MISSING_SO_RE.search(combined)
+    if missing_so:
+        return CompilerCheck(False, exe, f"{exe} is missing a shared library it needs: {missing_so.group(1)} "
+                                        "(rebuild gsc-tool's dependencies, or install that library package)")
+    first_line = next((ln.strip() for ln in combined.splitlines() if ln.strip()), "")
+    return CompilerCheck(True, exe, f"runs: {first_line}" if first_line else
+                         f"ran (exit {proc.returncode}) with no output for --version")
 
 
 def compile_source(source: Path, compiler: str, args: list[str], timeout: float = 60.0) -> CompileResult:

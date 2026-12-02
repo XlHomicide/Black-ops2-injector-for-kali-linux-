@@ -24,7 +24,7 @@ from .. import __version__, config as config_mod, logsetup
 from ..compat import Method, Report, analyze, write_manifest
 from ..history import History
 from ..formats import gsc as gscfmt
-from ..gsc_compiler import CompileError, compile_source, find_compiler
+from ..gsc_compiler import CompileError, check_compiler, compile_source
 from ..gsc_inject import GscInjectError, GscInjector
 from ..gsc_loaders import DeadOpsError, DeadOpsTransfer
 from ..gsc_scripts import Kind as GscKind, ScriptCollection, analyze as analyze_gsc, make_beacon, splice_beacon
@@ -117,7 +117,7 @@ class MainWindow(QMainWindow):
         self.gsc_beacon_name = ""
         self._deadops_ok: bool | None = None   # None = not checked yet
         self._gsc_live_endian: str | None = None
-        self._compiler_path: str | None = None  # cached find_compiler() result; see _refresh_compiler_status
+        self._compiler_path: str | None = None  # cached check_compiler() result; see _refresh_compiler_status
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
         self.setMinimumSize(880, 620)  # keeps the layout usable on smaller/laptop screens
@@ -594,7 +594,7 @@ class MainWindow(QMainWindow):
         else:
             self.card_dbg.set("warn" if st.reachable else "idle", "Not running", "optional for plugin install")
         g = st.game
-        state = "ok" if g.running else "warn" if (g.mounted or g.installed) else "bad"
+        state = "ok" if g.running else "warn" if (g.mounted or g.installed or g.title_mismatch) else "bad"
         self.card_game.set(state, g.status_text, g.title or "")
         self.lbl_tid.setText(g.title_id or "—")
         self.lbl_title.setText(g.title or "—")
@@ -761,23 +761,29 @@ class MainWindow(QMainWindow):
         self.cfg.gsc.target_script = self.gsc_target.text().strip() or self.cfg.gsc.target_script
         inj = self._injector()
         self.cancel_event.clear()
-        return GscInjector(self.cfg, self.profile, inj._dbg, self.history, self.cancel_event)
+        return GscInjector(self.cfg, self.profile, inj._dbg, self.history, self.cancel_event, ftp_factory=inj._ftp)
 
     def _deadops(self) -> DeadOpsTransfer:
         inj = self._injector()
         return DeadOpsTransfer(self.cfg, inj._ftp)
 
     def _refresh_compiler_status(self) -> None:
-        """Resolve the configured compiler once and cache it, instead of
-        calling find_compiler() (a PATH/filesystem lookup) on every
-        _update_buttons() tick."""
-        self._compiler_path = find_compiler(self.cfg.gsc.compiler)
-        if self._compiler_path:
-            self.gsc_compiler_lbl.setText(f"Found: {self._compiler_path}  ({' '.join(self.cfg.gsc.compiler_args)})")
+        """Actually try to execute the configured compiler (not just check
+        that a file with that name exists) once, and cache the resolved
+        path, instead of doing either on every _update_buttons() tick."""
+        check = check_compiler(self.cfg.gsc.compiler)
+        self._compiler_path = check.path if check.ok else None
+        if check.ok:
+            self.gsc_compiler_lbl.setText(f"Found: {check.path}  [{check.detail}]  "
+                                          f"({' '.join(self.cfg.gsc.compiler_args)})")
+            log.info("GSC compiler check: %s", check.detail)
+        elif check.path:
+            self.gsc_compiler_lbl.setText(f"'{self.cfg.gsc.compiler}' found at {check.path} but {check.detail}")
+            log.warning("GSC compiler check failed: %s", check.detail)
         else:
             self.gsc_compiler_lbl.setText(
                 f"'{self.cfg.gsc.compiler}' not found - source files can't be compiled "
-                "(install xensik/gsc-tool, or Browse to it, or select an already-compiled script)")
+                "(build xensik/gsc-tool, or Browse to an existing build, or select an already-compiled script)")
 
     def _on_compiler_path_changed(self) -> None:
         self.cfg.gsc.compiler = self.gsc_compiler_path.text().strip() or self.cfg.gsc.compiler
@@ -994,12 +1000,28 @@ class MainWindow(QMainWindow):
 
         self._run("Compiling", job, done)
 
+    def _detected_game_line(self) -> str:
+        """The actual detected Title ID/version, for explicit confirmation
+        before any injection action - never silently skipped, and never
+        just "a button was clicked"."""
+        st = self.status
+        if not st or not st.game.title_id:
+            return "⚠ NOT DETECTED - Black Ops II's Title ID/version could not be confirmed on this console."
+        g = st.game
+        line = f"Detected: Title ID {g.title_id}, version {g.version or 'unknown'}"
+        if g.title_mismatch:
+            line += "\n⚠ This does not match the configured profile - see the Console log for why."
+        elif g.version and self.profile.supported_versions and g.version not in self.profile.supported_versions:
+            line += f"\n⚠ This profile is configured for {', '.join(self.profile.supported_versions)}."
+        return line
+
     def on_gsc_inject(self) -> None:
         method = self._current_method()
+        confirm_line = self._detected_game_line()
         if method == "deadops_sprx":
             if QMessageBox.question(
                     self, "Transfer to DeadOps",
-                    f"Upload {self.gsc_name} to the DeadOps plugin on the console?\n\n"
+                    f"Upload {self.gsc_name} to the DeadOps plugin on the console?\n\n{confirm_line}\n\n"
                     "DeadOps is a separate, third-party GoldHEN plugin - this app does not build, ship, or "
                     "verify its compatibility with your firmware. You must already have it installed and "
                     "loaded.") != QMessageBox.Yes:
@@ -1012,6 +1034,7 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(
                 self, "Inject GSC",
                 f"Replace '{self.gsc_target.text().strip()}' in the running game with {self.gsc_name}?\n\n"
+                f"{confirm_line}\n\n"
                 "Do this from the main menu or pre-game lobby. If the script is broken the game may "
                 "crash when the match loads.") != QMessageBox.Yes:
             return
