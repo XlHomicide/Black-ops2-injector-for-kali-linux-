@@ -119,6 +119,15 @@ class MainWindow(QMainWindow):
         self._deadops_ok: bool | None = None   # None = not checked yet
         self._gsc_live_endian: str | None = None
         self._compiler_path: str | None = None  # cached check_compiler() result; see _refresh_compiler_status
+        # Logged-diagnostics state: remembers the last computed enabled/
+        # disabled value for these two buttons so _update_buttons() only
+        # logs on an actual change (compile finishing, connecting,
+        # disconnecting, the game starting/stopping, etc.) instead of on
+        # every call - but it always logs the reason at the moment it
+        # changes, so the Console tab itself says exactly which prerequisite
+        # is unmet instead of only a tooltip you have to hover to find.
+        self._last_gsc_inject_enabled: bool | None = None
+        self._last_gsc_verify_enabled: bool | None = None
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
         # Keeps the layout usable on smaller/laptop screens. Below this,
@@ -614,14 +623,23 @@ class MainWindow(QMainWindow):
         self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
         if method == "deadops_sprx":
             self.btn_gsc_inject.setText("Transfer to DeadOps")
-            self.btn_gsc_inject.setEnabled(idle and connected and gsc_ready)
+            inject_ok = idle and connected and gsc_ready
             self.btn_gsc_restore.setEnabled(False)
             self.btn_gsc_dump.setEnabled(False)
         else:
             self.btn_gsc_inject.setText("Inject GSC")
-            self.btn_gsc_inject.setEnabled(idle and dbg and game_up and gsc_ready)
+            inject_ok = idle and dbg and game_up and gsc_ready
             self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
             self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
+        self.btn_gsc_inject.setEnabled(inject_ok)
+        inject_reason = self._gsc_inject_disabled_reason(idle, connected, dbg, game_up, gsc_ready, method)
+        self.btn_gsc_inject.setToolTip("" if inject_ok else inject_reason)
+        if inject_ok != self._last_gsc_inject_enabled:
+            self._last_gsc_inject_enabled = inject_ok
+            if not inject_ok:
+                log.info("'%s' disabled: %s", self.btn_gsc_inject.text(), inject_reason)
+            elif st:  # don't log the trivial "enabled" at app startup before anything has happened
+                log.info("'%s' is now enabled.", self.btn_gsc_inject.text())
         # The armed beacon must actually belong to the currently selected/
         # compiled script, not just exist from some earlier compile of a
         # different file - otherwise "Verify execution" would search for a
@@ -629,10 +647,38 @@ class MainWindow(QMainWindow):
         beacon_matches = self.gsc_beacon is not None and self.gsc_beacon_name == self.gsc_name
         verify_ok = idle and dbg and game_up and beacon_matches
         self.btn_gsc_verify_exec.setEnabled(verify_ok)
+        verify_reason = self._verify_exec_disabled_reason(idle, dbg, game_up, beacon_matches)
         self.btn_gsc_verify_exec.setToolTip(
-            "Search the running game's memory for this script's execution beacon."
-            if verify_ok else self._verify_exec_disabled_reason(idle, dbg, game_up, beacon_matches))
+            "Search the running game's memory for this script's execution beacon." if verify_ok else verify_reason)
+        if verify_ok != self._last_gsc_verify_enabled:
+            self._last_gsc_verify_enabled = verify_ok
+            if not verify_ok:
+                log.info("'Verify execution' disabled: %s", verify_reason)
+            elif st:
+                log.info("'Verify execution' is now enabled.")
         self.btn_cancel.setEnabled(not idle)
+
+    def _gsc_inject_disabled_reason(self, idle: bool, connected: bool, dbg: bool, game_up: bool,
+                                    gsc_ready: bool, method: str) -> str:
+        """Exactly why the Inject GSC/Transfer to DeadOps button is
+        unavailable right now - logged to the Console tab (not just shown
+        as a tooltip) the moment it becomes true, so this is visible
+        without guessing from the button simply being greyed out."""
+        if not idle:
+            return "Unavailable while another operation is running."
+        if method == "deadops_sprx":
+            if not connected:
+                return "Unavailable: not connected to the PS4 (click Connect / Refresh)."
+        else:
+            if not dbg:
+                return "Unavailable: ps4debug is not connected (load it, then Connect / Refresh)."
+            if not game_up:
+                return "Unavailable: Black Ops II is not confirmed running on the console."
+        if not gsc_ready:
+            if not self.gsc_data:
+                return "Unavailable: no valid compiled script is currently loaded/selected."
+            return "Unavailable: the selected script failed its compatibility check (see the report above)."
+        return ""
 
     def _verify_exec_disabled_reason(self, idle: bool, dbg: bool, game_up: bool, beacon_matches: bool) -> str:
         """Exactly why 'Verify execution' is unavailable right now - shown
@@ -1094,6 +1140,25 @@ class MainWindow(QMainWindow):
                         log.info("Saved compiled script to %s", out)
                 except OSError:
                     pass
+                # Explicit summary at the exact moment compiling finishes -
+                # not just relying on the transition-logging in
+                # _update_buttons(), which stays silent if Inject/Verify
+                # were already disabled before this compile started (e.g.
+                # no PS4/ps4debug/game yet) and so don't newly "transition"
+                # to disabled now. _update_buttons() has already run via
+                # _finish() calling this done() callback's caller - call it
+                # again here is unnecessary since it already reflects
+                # gsc_data/gsc_beacon set just above; read its result back.
+                self._update_buttons()
+                if self.btn_gsc_inject.isEnabled() and self.btn_gsc_verify_exec.isEnabled():
+                    log.info("Compiled successfully: Inject GSC and Verify execution are both ready.")
+                else:
+                    if not self.btn_gsc_inject.isEnabled():
+                        log.info("Compiled successfully, but Inject GSC is still disabled: %s",
+                                self.btn_gsc_inject.toolTip())
+                    if not self.btn_gsc_verify_exec.isEnabled():
+                        log.info("Compiled successfully, but Verify execution is still disabled: %s",
+                                self.btn_gsc_verify_exec.toolTip())
             elif err:
                 self.gsc_verdict.setText("Compilation failed (see console)")
 

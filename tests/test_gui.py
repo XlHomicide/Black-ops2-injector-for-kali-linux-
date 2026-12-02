@@ -323,6 +323,48 @@ def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg
         win.close()
 
 
+def test_gsc_compile_success_without_console_leaves_buttons_disabled_with_reason(qapp, cfg, tmp_path, caplog):
+    """Reproduces the reported scenario: a script compiles successfully
+    (beacon spliced into init()) while never having connected to a PS4 at
+    all, so ps4debug/game-running are never confirmed.
+
+    Inject GSC and Verify execution must stay disabled - these are
+    legitimate prerequisites, not a bug to force past - but the Console
+    log must say in plain language *why*, via the diagnostic logging
+    added in _update_buttons()/on_gsc_compile(), not just a tooltip.
+    """
+    caplog.set_level("INFO", logger="bo2inject.gui")
+    win = MainWindow(cfg)
+    try:
+        assert win.status is None, "never connected: dbg/game_up must both be unavailable"
+
+        tool = _fake_gsc_tool(tmp_path)
+        win.gsc_compiler_path.setText(str(tool))
+        win._on_compiler_path_changed()
+
+        src = tmp_path / "menu.gsc"
+        src.write_text("init()\n{\n\tlevel thread onPlayerConnect();\n}\n")
+        win.gsc_path.setText(str(src))
+        win.on_gsc_compile()
+        pump(qapp, win, lambda: not win.busy)
+
+        assert win.gsc_data, "compile should have succeeded and produced bytes"
+        assert win.gsc_beacon is not None, "a beacon must have been armed"
+
+        assert not win.btn_gsc_inject.isEnabled(), \
+            "Inject GSC must stay disabled: ps4debug/game were never confirmed - must not be forced enabled"
+        assert not win.btn_gsc_verify_exec.isEnabled(), \
+            "Verify execution must stay disabled: ps4debug/game were never confirmed - must not be forced enabled"
+
+        messages = "\n".join(r.getMessage() for r in caplog.records)
+        assert "still disabled" in messages, \
+            "the post-compile summary must explicitly call out that a button stayed disabled"
+        assert "ps4debug is not connected" in messages, \
+            "the logged reason must name the actual unmet prerequisite (ps4debug), not stay silent or vague"
+    finally:
+        win.close()
+
+
 def test_gsc_verify_execution_disabled_when_beacon_belongs_to_other_script(qapp, cfg, sim, tmp_path):
     """A beacon armed for script A must not make 'Verify execution' look
     available while a different script B is the one currently loaded."""
