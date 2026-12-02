@@ -180,6 +180,137 @@ class GscInjector:
                 out.append(m)
         return out
 
+    # --------------------------------------------------- DB_FindXAssetHeader --
+    # Adapted from SPOMEN (github.com/aban-waleed/SPOMEN, a working BO2 PS4
+    # injector): src/SPOMEN.Core/InjectorEngine.cs's FindDb()/Inject() call
+    # the engine's own DB_FindXAssetHeader(type, name, ...) through a
+    # ps4debug RPC call instead of scanning memory for a name string. This
+    # is strictly an alternative, faster FIRST attempt - see locate() below,
+    # which falls back to the existing scan on ANY failure here, and never
+    # trusts this path's result without the same magic/length validation
+    # the scan-based path already does.
+    #
+    # DB_FindXAssetHeader's address is not hard-coded: it is found the same
+    # way SPOMEN finds it, by a byte-signature scan of the game's own
+    # executable code for a call site that loads TYPE_SCRIPTPARSETREE (49)
+    # into the first integer argument register, calls a function, and then
+    # dereferences +0x10 of the result (the buffer-pointer field, matching
+    # this project's own struct layout evidence). Like any signature scan,
+    # it can fail to match on a different game build - that is exactly the
+    # "signature not found" case this falls back from, not a crash.
+    TYPE_SCRIPTPARSETREE = 49
+
+    @staticmethod
+    def _rx_chunks(d: PS4Debug, pid: int, maps: list[MapEntry]):
+        """Yields (chunk_bytes, chunk_base_addr) over every readable+
+        executable mapping, 256 KB at a time with a 128-byte tail overlap
+        so a signature split across a chunk boundary is still found -
+        same approach as SPOMEN's RxChunks(). This always reads
+        executable memory regardless of [gsc] scan_exec, which only
+        governs the separate, configurable asset-data scan: this is a
+        one-time, bounded search over CODE, not the user-tunable data
+        scan."""
+        for m in maps:
+            if not (m.prot & PROT_READ) or not (m.prot & PROT_EXEC) or m.size <= 64:
+                continue
+            tail = b""
+            off = 0
+            while off + 32 < m.size:
+                want = min(262144, m.size - off)
+                try:
+                    chunk = d.read_memory(pid, m.start + off, want)
+                except PS4DebugError:
+                    break
+                if len(chunk) != want:
+                    break
+                buf = tail + chunk
+                yield buf, m.start + off - len(tail)
+                tail = chunk[-128:] if len(chunk) >= 128 else chunk
+                off += 262016
+
+    def _find_db_function(self, d: PS4Debug, pid: int, maps: list[MapEntry]) -> int | None:
+        """Signature-scan for DB_FindXAssetHeader's address: a call site
+        that loads 49 (TYPE_SCRIPTPARSETREE) into edi (x86-64 opcode
+        `BF 31 00 00 00`), followed within 64 bytes by a near CALL
+        (`E8 <rel32>`), followed within the next 32 bytes by
+        `mov rax, [rax+0x10]` (`48 8B 40 10`) - reading the buffer-pointer
+        field of the returned asset record. Pattern and offsets taken
+        directly from SPOMEN's FindDb(), not invented here."""
+        for buf, base in self._rx_chunks(d, pid, maps):
+            i = 0
+            while i + 5 <= len(buf):
+                if buf[i:i + 5] != b"\xBF\x31\x00\x00\x00":
+                    i += 1
+                    continue
+                for c in range(i + 5, min(i + 5 + 64, len(buf) - 5)):
+                    if buf[c] != 0xE8:
+                        continue
+                    for e in range(c + 5, min(c + 5 + 32, len(buf) - 4)):
+                        if buf[e:e + 4] == b"\x48\x8B\x40\x10":
+                            (rel,) = struct.unpack_from("<i", buf, c + 1)
+                            return base + c + 5 + rel
+                i += 1
+        return None
+
+    def _find_via_db_lookup(self, d: PS4Debug, pid: int, maps: list[MapEntry], target: str,
+                            progress: Progress) -> ScriptAsset | None:
+        """Try locating `target` via the game's own asset lookup instead of
+        scanning memory. Returns None (never raises) on any failure, so
+        locate() can fall back to the scan unchanged - this must never be
+        the only way to find an asset."""
+        try:
+            db_addr = self._find_db_function(d, pid, maps)
+            if db_addr is None:
+                progress(4, "DB_FindXAssetHeader signature not found (falling back to memory scan)")
+                return None
+            progress(5, f"DB_FindXAssetHeader @ {db_addr:#x} (by signature); installing RPC stub")
+            stub = d.install_rpc(pid)
+            name_bytes = target.encode() + b"\0"
+            name_addr = d.alloc(pid, len(name_bytes))
+            d.write_memory(pid, name_addr, name_bytes)
+            data = 0
+            for _attempt in range(4):
+                data = d.call(pid, stub, db_addr, rdi=self.TYPE_SCRIPTPARSETREE, rsi=name_addr,
+                              rdx=1, rcx=0xFFFFFFFFFFFFFFFF)
+                if data:
+                    break
+                time.sleep(0.25)
+            if not data:
+                progress(6, "DB_FindXAssetHeader returned NULL (falling back to memory scan)")
+                return None
+            # The asset record SPOMEN documents: name ptr (8) + size u32 (4)
+            # + pad (4) + buffer ptr (8) = 24 bytes - matching this
+            # project's own default struct-layout assumption (name@0,
+            # size@8, buffer@16). The lookup itself guarantees `data` is
+            # the record for `target`; what's still independently
+            # validated here, exactly like the scan-based path, is that
+            # the buffer it points to is real, live T6 GSC data of a
+            # consistent size - never trusted on the RPC result alone.
+            raw = d.read_memory(pid, data, 32)
+            buf_addr = _q(raw, 16)
+            size = _d(raw, 8)
+            if not self._readable(maps, buf_addr, gsc.HEADER_SIZE):
+                progress(6, f"DB lookup result buffer {buf_addr:#x} is not readable (falling back to memory scan)")
+                return None
+            head = d.read_memory(pid, buf_addr, gsc.HEADER_SIZE)
+            if not head.startswith(gsc.MAGIC):
+                progress(6, "DB lookup result is not GSC data (falling back to memory scan)")
+                return None
+            if not (gsc.HEADER_SIZE < size <= MAX_SCRIPT and self._readable(maps, buf_addr, size)):
+                progress(6, f"DB lookup result size {size} is not valid (falling back to memory scan)")
+                return None
+            info = gsc.parse(head, size=size)
+            if not (info.ok and size >= info.header.min_size):
+                progress(6, "DB lookup result failed header validation (falling back to memory scan)")
+                return None
+            progress(40, f"Validated via DB_FindXAssetHeader: {target} @ {data:#x}, buffer {buf_addr:#x}, "
+                        f"{size:,} bytes")
+            return ScriptAsset(data, target, data, buf_addr, size, 0, 8, 16, info,
+                              ["located via DB_FindXAssetHeader RPC call (SPOMEN-derived), not a memory scan"])
+        except PS4DebugError as e:
+            progress(6, f"DB lookup failed ({e}); falling back to memory scan")
+            return None
+
     @staticmethod
     def _readable(maps: list[MapEntry], addr: int, n: int = 1) -> bool:
         return any(m.start <= addr and addr + n <= m.end and m.prot & PROT_READ for m in maps)
@@ -384,6 +515,10 @@ class GscInjector:
                 return a
             raise GscInjectError(f"[gsc] asset_address {int(self.g.asset_address):#x} does not hold a valid "
                                  f"'{target}' asset in this process. Clear it to use automatic search.")
+        if self.g.use_db_lookup:
+            a = self._find_via_db_lookup(d, pid, maps, target, progress)
+            if a:
+                return a
         regions = self._regions(maps)
         region_bytes = sum(r.size for r in regions)
         progress(2, f"Profile '{self.profile.name}'; effective scan settings: max_scan_mb={self.g.max_scan_mb:,.0f}, "

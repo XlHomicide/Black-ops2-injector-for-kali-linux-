@@ -290,6 +290,62 @@ def test_gsc_inject_failure_leaves_clean_ui_state_not_fake_success(qapp, cfg, si
         win.close()
 
 
+def test_gsc_compile_refuses_an_already_compiled_file(qapp, cfg, tmp_path, caplog):
+    """Regression test for the reported "Could not add beacon (could not
+    find a 'init()' function...)" immediately followed by "compilation
+    failed (exit 0): ... already compiled at <path>": both came from
+    on_gsc_compile() being run on a file that was already compiled T6
+    bytecode, not source text - gsc-tool's own CLI (src/tool/main.cpp)
+    detects the magic bytes and exits 0 with no output in that case,
+    which this app used to read as reaching 100% with a generic
+    "no pointer validated" failure much later, with no indication that
+    the input was never real source to begin with. Compile must now
+    refuse immediately, with a clear reason, instead of feeding compiled
+    bytes to the compiler at all."""
+    caplog.set_level("WARNING", logger="bo2inject.gui")
+    win = MainWindow(cfg)
+    try:
+        already_compiled = tmp_path / "_clientids.gsc"
+        already_compiled.write_bytes(build_t6(seed=14))  # same name a real source file could have
+        win.gsc_path.setText(str(already_compiled))
+        win._update_buttons()
+        assert not win.btn_gsc_compile.isEnabled(), \
+            "Compile must be disabled for a file that is already compiled bytecode"
+
+        win.on_gsc_compile()  # defense in depth: must refuse even if called directly
+        assert any("already a compiled T6 GSC script" in r.getMessage() for r in caplog.records)
+    finally:
+        win.close()
+
+
+def test_gsc_compile_button_recovers_after_successful_compile(qapp, cfg, tmp_path):
+    """The fix above must not reintroduce the earlier bug (Compile
+    permanently disabled once a file has been compiled): a SOURCE file
+    this app just compiled is cached in gsc_collection as Kind.COMPILED,
+    but the file ON DISK is still source text and perfectly
+    recompilable - Compile must stay enabled for it."""
+    win = MainWindow(cfg)
+    try:
+        tool = _fake_gsc_tool(tmp_path)
+        win.gsc_compiler_path.setText(str(tool))
+        win._on_compiler_path_changed()
+        src = tmp_path / "menu.gsc"
+        src.write_text("init()\n{\n\tlevel thread onPlayerConnect();\n}\n")
+        win.gsc_path.setText(str(src))
+        win.on_gsc_compile()
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and win.busy:
+            qapp.processEvents()
+            time.sleep(0.02)
+        win._update_buttons()
+        assert win.gsc_data, "compile should have succeeded"
+        assert win.btn_gsc_compile.isEnabled(), \
+            "Compile must stay enabled for a source file that is still source on disk, even once compiled"
+    finally:
+        win.close()
+
+
 def test_gsc_compile_always_adds_beacon(qapp, cfg, tmp_path, monkeypatch):
     """Compiling a source script must always splice and arm an execution
     beacon - there is no longer an opt-in checkbox for it."""

@@ -111,6 +111,17 @@ class SimConsole:
         self.game_pid = GAME_PID
         self.loaded_modules: list[str] = []
         self.injected_regions: list[tuple[int, int, int]] = []
+        # DB_FindXAssetHeader RPC simulation (see gsc_inject.py
+        # _find_via_db_lookup): a fake, fixed "function address" tests can
+        # point the signature scan at, an RPC stub address, and a
+        # name -> asset-record-address map simulating what the real engine
+        # function would do - looking up the record for the name it's
+        # called with. Nothing is executed; CMD_PROC_CALL below just reads
+        # the name from the caller-allocated buffer and returns whatever
+        # was registered for it (or 0), so install_rpc()/call()'s wire
+        # protocol is exercised honestly without an actual x86 interpreter.
+        self.rpc_stub = 0x600000000
+        self.db_records: dict[bytes, int] = {}
         self.notifications: list[str] = []
         self.payloads: list[bytes] = []
         self._threads: list[threading.Thread] = []
@@ -147,6 +158,12 @@ class SimConsole:
     def _build_memory(self, endian: str = "little") -> None:
         m = self.mem = SimMemory()
         m.add("eboot.bin", 0x400000, 0x10000, 5)
+        # Fully backed (unlike eboot.bin above, which deliberately declares
+        # a much larger map span than its real backing - see its own
+        # comment elsewhere) executable region for signature-scan tests
+        # (GscInjector._find_db_function): big enough for one real
+        # 256 KB chunk read to succeed outright.
+        m.add("codesig_test", 0x500000, 0x40000, 5)
         heap = m.add("heap", 0x200000000, 4 * 1024 * 1024, 3)
         zone = m.add("zone", 0x300000000, 4 * 1024 * 1024, 3)
         m.add("guard", 0x380000000, 0x10000, 0)  # unreadable
@@ -343,6 +360,20 @@ class SimConsole:
                         c.sendall(u32(OK) + struct.pack("<Q", a))
                     elif cmd == 0xBDAA000C:  # PROC_FREE
                         c.sendall(u32(OK))
+                    elif cmd == 0xBDAA0005:  # PROC_INTALL
+                        c.sendall(u32(OK) + struct.pack("<Q", self.rpc_stub))
+                    elif cmd == 0xBDAA0006:  # PROC_CALL
+                        (pid, rpcstub, rip, rdi, rsi, rdx, rcx, r8, r9) = struct.unpack("<IQQQQQQQQ", body)
+                        result = 0
+                        if rip and rdi == 49:
+                            raw = b""
+                            for n in (256, 128, 64, 32, 16):
+                                raw = self.mem.read(rsi, n) or b""
+                                if raw:
+                                    break
+                            name = raw.split(b"\0", 1)[0] + b"\0"
+                            result = self.db_records.get(name, 0)
+                        c.sendall(u32(OK) + struct.pack("<IQ", pid, result))
                     elif cmd == 0xBDAA0007:
                         pid, size = struct.unpack("<iI", body)
                         if pid != self.game_pid or not self.game_running:

@@ -41,6 +41,12 @@ scan_exec = false         # also search executable regions (slower)
 max_region_mb = 1024.0    # skip single regions larger than this
 max_scan_mb = 4096.0      # total read budget per search pass
 chunk_kb = 1024           # PROC_READ chunk size
+# Try the game's own DB_FindXAssetHeader (via a ps4debug RPC call) before
+# the memory scan above - adapted from SPOMEN (aban-waleed/SPOMEN), a
+# working BO2 PS4 injector. Falls back to the scan automatically on any
+# failure (signature not found, RPC error, invalid result); never
+# trusted blindly, always re-validated. Set false to always use the scan.
+use_db_lookup = true
 
 [deadops]
 # DeadOps (github.com/ItsJokerZz/DeadOps, MIT) is a third-party GoldHEN

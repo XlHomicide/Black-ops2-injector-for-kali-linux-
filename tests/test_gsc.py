@@ -57,6 +57,76 @@ def test_t6_header_parse():
 
 
 # ------------------------------------------------------------------ locate --
+def test_find_db_function_decodes_signature(cfg, tmp_path, sim):
+    """Unit test for the SPOMEN-derived DB_FindXAssetHeader signature scan
+    (GscInjector._find_db_function): place the exact byte pattern (mov
+    edi,49 / call rel32 / mov rax,[rax+0x10]) in the sim's real eboot.bin
+    backing memory and confirm the computed target address matches the
+    rel32 encoded in it - this is pure decode logic, no RPC involved."""
+    sig_addr = 0x500000 + 0x1000
+    rel = 0x1234
+    blob = b"\xBF\x31\x00\x00\x00" + b"\x90" * 10 + b"\xE8" + struct.pack("<i", rel) + b"\x90" * 5 + b"\x48\x8B\x40\x10"
+    assert sim.mem.write(sig_addr, blob)
+    expected = (sig_addr + 15) + 5 + rel
+    g = gi(cfg, tmp_path)
+    with g._dbg() as d:
+        maps = d.process_maps(sim.game_pid)
+        found = g._find_db_function(d, sim.game_pid, maps)
+    assert found == expected, f"{found:#x} != {expected:#x}"
+
+
+def test_locate_uses_db_lookup_when_available(cfg, tmp_path, sim):
+    """End-to-end (within what the simulated console can honestly
+    exercise): with the signature present and a matching record
+    registered in the sim's fake asset database, locate() must resolve
+    the asset via the fast DB_FindXAssetHeader RPC path - not fall
+    through to the memory scan - and the result must still pass this
+    project's own independent validation (real T6 magic + consistent
+    length), never trusted from the RPC call alone."""
+    target = cfg.gsc.target_script
+    sig_addr = 0x500000 + 0x1000
+    rel = 0x1234
+    blob = b"\xBF\x31\x00\x00\x00" + b"\x90" * 10 + b"\xE8" + struct.pack("<i", rel) + b"\x90" * 5 + b"\x48\x8B\x40\x10"
+    assert sim.mem.write(sig_addr, blob)
+
+    # A fresh, independent asset record + buffer (NOT the sim's built-in
+    # ASSET_ADDR one), so this only passes if the DB lookup path - not
+    # the ordinary scan, which would also find the built-in one - is what
+    # actually produced the result.
+    record_addr = 0x200000000 + 0x380000
+    buf_addr = 0x300000000 + 0x180000
+    script = build_t6(seed=41)
+    assert sim.mem.write(buf_addr, script)
+    assert sim.mem.write(record_addr, struct.pack("<QIIQ", 0, len(script), 0, buf_addr))
+    sim.db_records[target.encode() + b"\0"] = record_addr
+
+    g = gi(cfg, tmp_path)
+    with g._dbg() as d:
+        pid = g._game(d).pid
+        a = g.locate(d, pid, target, noop)
+    assert a.address == record_addr
+    assert a.buffer == buf_addr
+    assert a.length == len(script)
+    assert any("DB_FindXAssetHeader" in n for n in a.notes), a.notes
+
+
+def test_locate_falls_back_to_scan_when_db_lookup_unavailable(cfg, tmp_path, sim):
+    """With no signature present anywhere (the ordinary case for every
+    other test in this file, run with use_db_lookup now defaulting True),
+    locate() must fall back to the existing scan and behave exactly as
+    before - this is the same assertion as
+    test_locate_finds_real_asset_and_skips_decoys, re-run explicitly
+    against the new default to prove the new fast path never breaks the
+    existing one when it can't engage."""
+    assert cfg.gsc.use_db_lookup is True
+    g = gi(cfg, tmp_path)
+    inj = Injector(cfg, cfg.games["bo2"])
+    with inj._dbg() as d:
+        a = g.locate(d, sim.game_pid, cfg.gsc.target_script, noop)
+    assert a.address == ASSET_ADDR
+    assert a.buffer == ORIG_BUF and a.length == len(sim.orig_script)
+
+
 def test_locate_finds_real_asset_and_skips_decoys(cfg, tmp_path, sim):
     g = gi(cfg, tmp_path)
     inj = Injector(cfg, cfg.games["bo2"])

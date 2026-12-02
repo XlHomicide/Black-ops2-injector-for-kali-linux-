@@ -655,8 +655,17 @@ class MainWindow(QMainWindow):
         # Compile only needs: idle, a source path typed/selected, and a
         # working compiler - it's always safe to recompile, since
         # on_gsc_compile() always overwrites gsc_data/gsc_name/gsc_beacon
-        # with the fresh result.
-        self.btn_gsc_compile.setEnabled(idle and bool(src) and self._compiler_path is not None)
+        # with the fresh result. It must NOT be offered for a file that is
+        # already compiled T6 bytecode: feeding compiled bytes back into
+        # gsc-tool as "source" is exactly what produced the reported
+        # "already compiled at <path>" (exit 0, no output) and the
+        # accompanying "could not find init()" beacon warning - gsc-tool
+        # itself detects the magic bytes and refuses, but by then the
+        # beacon step has already silently skipped itself on binary
+        # garbage decoded as "text".
+        already_compiled_on_disk = bool(src) and self._path_is_compiled_on_disk(Path(src))
+        self.btn_gsc_compile.setEnabled(idle and bool(src) and self._compiler_path is not None
+                                       and not already_compiled_on_disk)
         self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
         if method == "deadops_sprx":
             self.btn_gsc_inject.setText("Transfer to DeadOps")
@@ -717,6 +726,25 @@ class MainWindow(QMainWindow):
                 return "Unavailable: no valid compiled script is currently loaded/selected."
             return "Unavailable: the selected script failed its compatibility check (see the report above)."
         return ""
+
+    @staticmethod
+    def _path_is_compiled_on_disk(path: Path) -> bool:
+        """Whether the file CURRENTLY on disk at `path` is already
+        compiled T6 GSC bytecode - read fresh every time, not from
+        self.gsc_collection's cached entry. The cache is deliberately
+        stale-on-purpose for a path this app just compiled (update()
+        registers the freshly compiled BYTES under the source path
+        without re-reading it, so the source file on disk is unchanged
+        and still perfectly recompilable) - using the cache here would
+        wrongly block recompiling your own edited source after a
+        successful compile. Only an actual fresh read can tell "this
+        path's file is already compiled" apart from "we compiled this
+        path before, but its on-disk source is still source"."""
+        try:
+            with path.open("rb") as f:
+                return gscfmt.is_compiled(f.read(8))
+        except OSError:
+            return False
 
     def _gsc_payload_sha256(self) -> str:
         return hashlib.sha256(self.gsc_data).hexdigest() if self.gsc_data else ""
@@ -1156,6 +1184,19 @@ class MainWindow(QMainWindow):
     def on_gsc_compile(self) -> None:
         p = Path(self.gsc_path.text().strip()).expanduser()
         g = self.cfg.gsc
+        # Defense in depth: _update_buttons() already disables the Compile
+        # button for an already-compiled file, but never trust a UI gate
+        # alone - re-check here too, since gsc-tool's own behavior for a
+        # compiled-bytes input (exit 0, "already compiled at <path>", no
+        # output file) looks exactly like "nothing happened", not a loud
+        # failure, and p.read_text(errors="replace") never raises on
+        # binary content either, so nothing upstream of gsc-tool itself
+        # would otherwise catch this.
+        if self._path_is_compiled_on_disk(p):
+            log.warning("'%s' is already a compiled T6 GSC script - nothing to compile. "
+                       "Select it directly with Inject GSC, or pick its original .gsc SOURCE file instead.",
+                       p.name)
+            return
 
         def job(progress):
             # An execution beacon is always spliced into source compiles, so

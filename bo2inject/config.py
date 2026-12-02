@@ -58,6 +58,15 @@ class GscCfg:
     max_region_mb: float = 1024.0
     max_scan_mb: float = 4096.0
     chunk_kb: int = 1024
+    # Try the game's own DB_FindXAssetHeader (via ps4debug RPC call) before
+    # falling back to the memory scan above - adapted from SPOMEN
+    # (aban-waleed/SPOMEN), a working BO2 PS4 injector, which locates
+    # script assets this way instead of scanning for a name string. Never
+    # trusted blindly: the result is still validated (T6 GSC magic +
+    # consistent length) before use, and any failure (signature not
+    # found, RPC error, invalid result) falls back to the scan below
+    # automatically. Disable if this ever misbehaves on your build.
+    use_db_lookup: bool = True
 
 
 @dataclass

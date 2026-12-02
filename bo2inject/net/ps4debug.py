@@ -31,6 +31,8 @@ CMD_PROC_LIST = 0xBDAA0001
 CMD_PROC_READ = 0xBDAA0002
 CMD_PROC_WRITE = 0xBDAA0003
 CMD_PROC_MAPS = 0xBDAA0004
+CMD_PROC_INTALL = 0xBDAA0005
+CMD_PROC_CALL = 0xBDAA0006
 CMD_PROC_ELF = 0xBDAA0007
 CMD_PROC_INFO = 0xBDAA000A
 CMD_PROC_ALLOC = 0xBDAA000B
@@ -278,6 +280,47 @@ class PS4Debug:
         if addr == 0:
             raise PS4DebugError("PROC_ALLOC returned a NULL address")
         return addr
+
+    def install_rpc(self, pid: int) -> int:
+        """CMD_PROC_INTALL (0xBDAA0005): installs ps4debug's RPC stub in
+        `pid` and returns its address, required before call(). Packet
+        layout (request: struct cmd_proc_install_packet { u32 pid }, 4
+        bytes; response: struct cmd_proc_install_response { u64 rpcstub },
+        8 bytes) verified against a0zhar/ps4debug's debugger/include/
+        protocol.h and debugger/source/proc.c - the same source family
+        this module's other commands are already verified against (see
+        module docstring), not invented here.
+        """
+        self._send_cmd(CMD_PROC_INTALL, struct.pack("<I", pid))
+        self._check_status("PROC_INTALL")
+        (stub,) = struct.unpack("<Q", self._recv_exact(8))
+        if stub == 0:
+            raise PS4DebugError("PROC_INTALL returned a NULL RPC stub")
+        return stub
+
+    def call(self, pid: int, rpc_stub: int, rip: int, rdi: int = 0, rsi: int = 0, rdx: int = 0,
+             rcx: int = 0, r8: int = 0, r9: int = 0) -> int:
+        """CMD_PROC_CALL (0xBDAA0006): calls the function at `rip` in `pid`
+        with up to 6 integer/pointer arguments passed exactly as the SysV
+        AMD64 ABI would (rdi, rsi, rdx, rcx, r8, r9, in that order), and
+        returns rax. Requires install_rpc() first. Packet layout (request:
+        struct cmd_proc_call_packet { u32 pid; u64 rpcstub; u64 rpc_rip;
+        u64 rpc_rdi; u64 rpc_rsi; u64 rpc_rdx; u64 rpc_rcx; u64 rpc_r8;
+        u64 rpc_r9; }, 68 bytes; response: struct cmd_proc_call_response
+        { u32 pid; u64 rpc_rax; }, 12 bytes) verified against
+        a0zhar/ps4debug's protocol.h/proc.c, same as install_rpc() above.
+
+        This runs arbitrary code the console already has mapped (no code
+        of ours is injected) with caller-supplied arguments - use it only
+        to call a function whose address and calling convention are
+        independently known, and always validate whatever it returns
+        before trusting it (see gsc_inject.py's use of this).
+        """
+        body = struct.pack("<IQQQQQQQQ", pid, rpc_stub, rip, rdi, rsi, rdx, rcx, r8, r9)
+        self._send_cmd(CMD_PROC_CALL, body)
+        self._check_status("PROC_CALL")
+        _pid, rax = struct.unpack("<IQ", self._recv_exact(12))
+        return rax
 
     def free(self, pid: int, address: int, length: int) -> None:
         """CMD_PROC_FREE. Upstream never reports failure."""
