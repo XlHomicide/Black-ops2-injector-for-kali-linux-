@@ -3,6 +3,7 @@ and every worker catches every exception, so a disconnect, a closed game or
 a bad payload is reported in the console instead of crashing the app."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QFont, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QTableWidget, QTableWidgetItem,
@@ -116,6 +117,15 @@ class MainWindow(QMainWindow):
         self.gsc_report = None
         self.gsc_beacon = None          # the Beacon spliced into the script last compiled
         self.gsc_beacon_name = ""
+        # SHA-256 of the payload bytes from the last successful transfer
+        # (direct-patch Inject GSC, or a verified DeadOps upload) - "" if
+        # none yet, or if the last attempt failed/was undone (Restore
+        # original). Verify execution requires this to match the CURRENT
+        # gsc_data's hash, not just a matching name: a beacon staying
+        # "armed" after a fresh recompile of the SAME file would otherwise
+        # look identical to one that was actually injected, even though
+        # the newly compiled bytes were never transferred to the console.
+        self._gsc_injected_sha256: str = ""
         self._deadops_ok: bool | None = None   # None = not checked yet
         self._gsc_live_endian: str | None = None
         self._compiler_path: str | None = None  # cached check_compiler() result; see _refresh_compiler_status
@@ -427,6 +437,26 @@ class MainWindow(QMainWindow):
         self.gsc_target.setToolTip("Script asset whose buffer is replaced (direct-patch method only). Your "
                                    "script must provide its entry points (for _clientids: init()).")
         form.addRow("Replace asset", self.gsc_target)
+        scan_row = QHBoxLayout()
+        self.gsc_scan_exec = QCheckBox("Also search executable memory ([gsc] scan_exec)")
+        self.gsc_scan_exec.setChecked(self.cfg.gsc.scan_exec)
+        self.gsc_scan_exec.setToolTip("Off by default: regions also marked executable are skipped for speed. "
+                                      "Turn this on if the target asset's name was found during a scan of "
+                                      "normally-excluded memory (see the 'not found' error's own diagnosis) - "
+                                      "this makes the scan slower, not faster.")
+        scan_row.addWidget(self.gsc_scan_exec)
+        self.gsc_max_region_mb = QDoubleSpinBox()
+        self.gsc_max_region_mb.setRange(1.0, 1_000_000.0)
+        self.gsc_max_region_mb.setDecimals(0)
+        self.gsc_max_region_mb.setSuffix(" MB")
+        self.gsc_max_region_mb.setValue(self.cfg.gsc.max_region_mb)
+        self.gsc_max_region_mb.setToolTip("[gsc] max_region_mb: single memory regions larger than this are "
+                                          "skipped entirely (not counted against max_scan_mb). Raise this - "
+                                          "not max_scan_mb - if the 'not found' error reports oversized "
+                                          "regions were excluded and may hold the target.")
+        scan_row.addWidget(QLabel("Max region size"))
+        scan_row.addWidget(self.gsc_max_region_mb)
+        form.addRow("Memory scan", scan_row)
         self.gsc_method = QComboBox()
         self.gsc_method.addItem("Direct memory patch (ps4debug) - recommended", "ps4debug_patch")
         self.gsc_method.addItem("DeadOps SPRX loader (file drop, third-party, unverified)", "deadops_sprx")
@@ -618,8 +648,15 @@ class MainWindow(QMainWindow):
         src = self.gsc_path.text().strip()
         method = self.gsc_method.currentData() if hasattr(self, "gsc_method") else "ps4debug_patch"
         gsc_ready = bool(self.gsc_data) and not (self.gsc_report and self.gsc_report.blocked)
-        self.btn_gsc_compile.setEnabled(idle and bool(src) and not self.gsc_data and
-                                        self._compiler_path is not None)
+        # Previously gated on "not self.gsc_data", which permanently
+        # disabled Compile the instant a compile succeeded once - with no
+        # way to recompile the same source (e.g. after editing it) or
+        # select a different one without reselecting from the table first.
+        # Compile only needs: idle, a source path typed/selected, and a
+        # working compiler - it's always safe to recompile, since
+        # on_gsc_compile() always overwrites gsc_data/gsc_name/gsc_beacon
+        # with the fresh result.
+        self.btn_gsc_compile.setEnabled(idle and bool(src) and self._compiler_path is not None)
         self.btn_gsc_remove.setEnabled(idle and bool(self.gsc_table.selectedItems()))
         if method == "deadops_sprx":
             self.btn_gsc_inject.setText("Transfer to DeadOps")
@@ -645,9 +682,10 @@ class MainWindow(QMainWindow):
         # different file - otherwise "Verify execution" would search for a
         # nonce that has nothing to do with what's loaded right now.
         beacon_matches = self.gsc_beacon is not None and self.gsc_beacon_name == self.gsc_name
-        verify_ok = idle and dbg and game_up and beacon_matches
+        injected_matches = self._gsc_is_current_payload_injected()
+        verify_ok = idle and dbg and game_up and beacon_matches and injected_matches
         self.btn_gsc_verify_exec.setEnabled(verify_ok)
-        verify_reason = self._verify_exec_disabled_reason(idle, dbg, game_up, beacon_matches)
+        verify_reason = self._verify_exec_disabled_reason(idle, dbg, game_up, beacon_matches, injected_matches)
         self.btn_gsc_verify_exec.setToolTip(
             "Search the running game's memory for this script's execution beacon." if verify_ok else verify_reason)
         if verify_ok != self._last_gsc_verify_enabled:
@@ -680,7 +718,21 @@ class MainWindow(QMainWindow):
             return "Unavailable: the selected script failed its compatibility check (see the report above)."
         return ""
 
-    def _verify_exec_disabled_reason(self, idle: bool, dbg: bool, game_up: bool, beacon_matches: bool) -> str:
+    def _gsc_payload_sha256(self) -> str:
+        return hashlib.sha256(self.gsc_data).hexdigest() if self.gsc_data else ""
+
+    def _gsc_is_current_payload_injected(self) -> bool:
+        """True only if the CURRENTLY loaded/compiled payload (by content,
+        not just by name) is the one a transfer (direct-patch Inject GSC,
+        or a verified DeadOps upload) actually last succeeded with. A
+        fresh compile of the same-named file produces different bytes
+        (new beacon nonce) but leaves gsc_name unchanged, so comparing
+        names alone would wrongly keep 'Verify execution' available for a
+        payload that was never actually sent to the console."""
+        return bool(self._gsc_injected_sha256) and self._gsc_injected_sha256 == self._gsc_payload_sha256()
+
+    def _verify_exec_disabled_reason(self, idle: bool, dbg: bool, game_up: bool, beacon_matches: bool,
+                                     injected_matches: bool = True) -> str:
         """Exactly why 'Verify execution' is unavailable right now - shown
         as the button's tooltip so this is visible without having to guess
         from the button simply being greyed out."""
@@ -697,6 +749,10 @@ class MainWindow(QMainWindow):
             return (f"Unavailable: the armed beacon belongs to '{self.gsc_beacon_name}', not the "
                    f"currently selected '{self.gsc_name or '(nothing selected)'}'. Recompile and "
                    "inject the script you want to verify.")
+        if not injected_matches:
+            return ("Unavailable: this exact compiled payload has not been successfully injected/"
+                    "transferred yet (recompiling changes the beacon, so a prior injection no longer "
+                    "counts). Inject GSC (or transfer to DeadOps) first, then Verify execution.")
         return ""
 
     # ------------------------------------------------------------ actions --
@@ -900,6 +956,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- GSC --
     def _gsc_injector(self) -> GscInjector:
         self.cfg.gsc.target_script = self.gsc_target.text().strip() or self.cfg.gsc.target_script
+        self.cfg.gsc.scan_exec = self.gsc_scan_exec.isChecked()
+        self.cfg.gsc.max_region_mb = self.gsc_max_region_mb.value()
         inj = self._injector()
         self.cancel_event.clear()
         return GscInjector(self.cfg, self.profile, inj._dbg, self.history, self.cancel_event, ftp_factory=inj._ftp)
@@ -1203,7 +1261,7 @@ class MainWindow(QMainWindow):
             self._save_config()
             name, data, beacon = self.gsc_name, self.gsc_data, self.gsc_beacon if self.gsc_beacon_name == self.gsc_name else None
             self._run("Transferring to DeadOps", self._deadops().transfer,
-                      lambda res, err: self._on_deadops_transferred(res, err, name, beacon), Path(self.gsc_path.text()), data)
+                      lambda res, err: self._on_deadops_transferred(res, err, name, data, beacon), Path(self.gsc_path.text()), data)
             return
         if QMessageBox.question(
                 self, "Inject GSC",
@@ -1213,9 +1271,20 @@ class MainWindow(QMainWindow):
                 "crash when the match loads.") != QMessageBox.Yes:
             return
         self._save_config()
-        self._run("Injecting GSC", self._gsc_injector().inject, self._on_injected, self.gsc_data, self.gsc_name)
+        self._run("Injecting GSC", self._gsc_injector().inject, self._on_gsc_injected, self.gsc_data, self.gsc_name)
 
-    def _on_deadops_transferred(self, result, err, name: str, beacon) -> None:
+    def _on_gsc_injected(self, msg, err) -> None:
+        """Like _on_injected(), but also records which exact payload (by
+        content hash) this successful injection actually sent - so
+        'Verify execution' only becomes available for THAT payload, not
+        just because a same-named beacon happens to still be armed."""
+        if err:
+            QMessageBox.critical(self, "Operation failed", err)
+            return
+        self._gsc_injected_sha256 = self._gsc_payload_sha256()
+        QMessageBox.information(self, "Done", msg)
+
+    def _on_deadops_transferred(self, result, err, name: str, data: bytes, beacon) -> None:
         if err:
             QMessageBox.critical(self, "Transfer failed", err)
             self.history.add("deadops_transfer", name, False, err)
@@ -1223,11 +1292,28 @@ class MainWindow(QMainWindow):
         self.history.add("deadops_transfer", name, result.verified, result.detail, sha256=result.sha256)
         if beacon is not None:
             self.gsc_beacon, self.gsc_beacon_name = beacon, name
+        if result.verified:
+            # Only a hash-verified upload counts as "injected": DeadOps
+            # loads the file from disk when the game next requests that
+            # script path, so an upload that failed its own SHA-256
+            # read-back check must not make Verify execution available.
+            self._gsc_injected_sha256 = hashlib.sha256(data).hexdigest()
         (QMessageBox.information if result.verified else QMessageBox.warning)(
             self, "Transfer result", result.detail)
 
     def on_gsc_restore(self) -> None:
-        self._run("Restoring GSC", self._gsc_injector().restore, self._on_injected)
+        self._run("Restoring GSC", self._gsc_injector().restore, self._on_gsc_restored)
+
+    def _on_gsc_restored(self, msg, err) -> None:
+        """A successful restore puts the ORIGINAL asset back in the game,
+        undoing any injection - so whatever was previously recorded as
+        'injected' no longer applies and Verify execution must stop being
+        available until something is injected again."""
+        if err:
+            QMessageBox.critical(self, "Operation failed", err)
+            return
+        self._gsc_injected_sha256 = ""
+        QMessageBox.information(self, "Done", msg)
 
     def on_gsc_dump(self) -> None:
         p, _ = QFileDialog.getSaveFileName(self, "Save script buffer",
@@ -1241,9 +1327,11 @@ class MainWindow(QMainWindow):
         # trusting that the button being clickable already guarantees it -
         # so this is never silently wrong even if called some other way.
         beacon_matches = self.gsc_beacon is not None and self.gsc_beacon_name == self.gsc_name
-        if not beacon_matches:
+        injected_matches = self._gsc_is_current_payload_injected()
+        if not (beacon_matches and injected_matches):
             reason = self._verify_exec_disabled_reason(not self.busy, bool(self.status and self.status.ps4debug),
-                                                        bool(self.status and self.status.game.running), beacon_matches)
+                                                        bool(self.status and self.status.game.running),
+                                                        beacon_matches, injected_matches)
             QMessageBox.information(self, "Verify execution", reason or "Verification is not available right now.")
             return
         nonce = self.gsc_beacon.nonce

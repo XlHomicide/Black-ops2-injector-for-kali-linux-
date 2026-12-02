@@ -272,7 +272,7 @@ def test_gsc_compile_always_adds_beacon(qapp, cfg, tmp_path, monkeypatch):
         win.close()
 
 
-def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg, sim, tmp_path):
+def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg, sim, tmp_path, monkeypatch):
     """Regression test for the reported 'Verify execution won't let me use
     it' bug (and Inject GSC being stuck disabled alongside it).
 
@@ -290,6 +290,8 @@ def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg
     been compiled) every time a script was compiled the way the GUI
     actually drives it.
     """
+    import PySide6.QtWidgets as qw
+    monkeypatch.setattr(qw.QMessageBox, "information", staticmethod(lambda *a, **k: qw.QMessageBox.Ok))
     win = MainWindow(cfg)
     try:
         win.ip.setText("127.0.0.1")
@@ -317,8 +319,64 @@ def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg
 
         win._update_buttons()
         assert win.btn_gsc_inject.isEnabled(), "Inject GSC must be enabled after a successful compile"
-        assert win.btn_gsc_verify_exec.isEnabled(), "Verify execution must be enabled: beacon matches the loaded script"
-        assert not win.btn_gsc_compile.isEnabled(), "Compile must not look re-clickable once already compiled"
+        assert win.btn_gsc_compile.isEnabled(), \
+            "Compile must stay clickable so the same or a different source can be recompiled/reselected"
+        # Verify execution must NOT be enabled from compiling alone - only
+        # after this exact payload has actually been injected (see
+        # _gsc_is_current_payload_injected()). This used to be the other
+        # reported bug: a beacon staying "armed" after compiling looked
+        # identical to one that was actually sent to the console.
+        assert not win.btn_gsc_verify_exec.isEnabled(), \
+            "Verify execution must stay disabled until the compiled payload is actually injected"
+
+        win._on_gsc_injected("ok", None)  # simulates the injector's own success callback
+        win._update_buttons()
+        assert win.btn_gsc_verify_exec.isEnabled(), \
+            "Verify execution must become enabled once this exact payload has been injected"
+    finally:
+        win.close()
+
+
+def test_gsc_verify_invalidated_by_new_payload_or_restore(qapp, cfg, tmp_path, monkeypatch):
+    """Focused test of _gsc_is_current_payload_injected()'s content-hash
+    check, independent of any actual compiler subprocess (whose fixed test
+    stub can't exercise "the bytes changed" on its own). After a
+    successful inject, Verify execution must go back to disabled the
+    moment gsc_data no longer matches what was actually injected - either
+    because different bytes were loaded, or because Restore original put
+    the console's original asset back."""
+    import PySide6.QtWidgets as qw
+    monkeypatch.setattr(qw.QMessageBox, "information", staticmethod(lambda *a, **k: qw.QMessageBox.Ok))
+    monkeypatch.setattr(qw.QMessageBox, "critical", staticmethod(lambda *a, **k: qw.QMessageBox.Ok))
+    win = MainWindow(cfg)
+    try:
+        win.gsc_data, win.gsc_name = build_t6(seed=11), "x.gsc"
+        win.gsc_beacon_name = win.gsc_name
+
+        class FakeBeacon:
+            nonce = "deadbeef"
+        win.gsc_beacon = FakeBeacon()
+
+        assert not win._gsc_is_current_payload_injected()
+        win._on_gsc_injected("ok", None)
+        assert win._gsc_is_current_payload_injected()
+
+        # Different bytes under the same name (e.g. a fresh compile of the
+        # same file) must invalidate it, even though gsc_name/gsc_beacon_name
+        # didn't change.
+        win.gsc_data = build_t6(seed=12)
+        assert not win._gsc_is_current_payload_injected()
+
+        # Re-inject that payload, then Restore original must invalidate it again.
+        win._on_gsc_injected("ok", None)
+        assert win._gsc_is_current_payload_injected()
+        win._on_gsc_restored("ok", None)
+        assert not win._gsc_is_current_payload_injected()
+
+        # A failed inject attempt must not mark anything as injected.
+        win._gsc_injected_sha256 = ""
+        win._on_gsc_injected(None, "boom")
+        assert not win._gsc_is_current_payload_injected()
     finally:
         win.close()
 

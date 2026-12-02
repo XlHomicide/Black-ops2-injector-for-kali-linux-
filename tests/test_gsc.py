@@ -103,6 +103,42 @@ def test_locate_not_found_message_says_budget_was_hit(cfg, tmp_path, sim):
     assert "raising it may help" in msg, msg
 
 
+def test_locate_not_found_but_present_in_excluded_region(cfg, tmp_path, sim):
+    """When the asset name is genuinely absent from the normal scan but
+    DOES exist in memory excluded by [gsc] scan_exec=false (sim's
+    eboot.bin region is readable+executable, prot=5, and excluded by
+    default), the error must report this as a TESTED fact, not a guess -
+    this is the "test whether the skipped regions contain the target"
+    requirement, not just reporting byte counts and leaving it to the
+    user to guess."""
+    target = "maps/mp/does_not_exist.gsc"
+    cfg.gsc.target_script = target
+    # The simulated console reports a 32 MB map span for eboot.bin but
+    # only backs the first 64 KB of it with real readable bytes (see
+    # sim_console.py) - a chunk read has to fit entirely inside that to
+    # succeed, so shrink chunk_kb (only affects how this probe reads,
+    # not what the primary scan excludes) to actually reach the needle.
+    cfg.gsc.chunk_kb = 32
+    needle = target.encode() + b"\0"
+    assert sim.mem.write(0x400000 + 0x100, needle), "writing into the sim's eboot.bin region must succeed"
+    with pytest.raises(GscInjectError) as exc:
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+    msg = str(exc.value)
+    assert "WAS found inside that excluded memory" in msg, msg
+    assert "enable [gsc] scan_exec" in msg, msg
+
+
+def test_locate_not_found_anywhere_says_so_after_probing_excluded(cfg, tmp_path, sim):
+    """Companion case: the asset name isn't in the excluded regions
+    either (the common case) - the message must say that was actually
+    checked, not just assumed."""
+    cfg.gsc.target_script = "maps/mp/does_not_exist.gsc"
+    with pytest.raises(GscInjectError) as exc:
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+    msg = str(exc.value)
+    assert "was NOT found in that excluded memory either" in msg, msg
+
+
 def test_bad_configured_address_rejected(cfg, tmp_path, sim):
     cfg.gsc.asset_address = ASSET_ADDR + 8
     with pytest.raises(GscInjectError, match="does not hold a valid"):

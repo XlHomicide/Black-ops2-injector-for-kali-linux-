@@ -164,6 +164,22 @@ class GscInjector:
             out.append(m)
         return out
 
+    def _excluded_regions(self, maps: list[MapEntry]) -> list[MapEntry]:
+        """The readable regions _regions() leaves out (also-executable
+        with scan_exec off, or over max_region_mb) - used only by the
+        diagnostic probe in locate() below, to test evidence-first whether
+        the asset actually lives in memory the normal scan skips, instead
+        of guessing from byte counts alone or blindly widening max_scan_mb
+        (a different setting that does not affect either exclusion)."""
+        cap = int(self.g.max_region_mb * 1024 * 1024)
+        out = []
+        for m in maps:
+            if not m.prot & PROT_READ or m.size <= 0:
+                continue
+            if (m.prot & PROT_EXEC and not self.g.scan_exec) or m.size > cap:
+                out.append(m)
+        return out
+
     @staticmethod
     def _readable(maps: list[MapEntry], addr: int, n: int = 1) -> bool:
         return any(m.start <= addr and addr + n <= m.end and m.prot & PROT_READ for m in maps)
@@ -211,18 +227,20 @@ class GscInjector:
                 progress(pct, f"{label}: {done / 1e6:,.0f}/{total / 1e6:,.0f} MB ({rate:.1f} MB/s)")
         return hits
 
-    def _not_found_detail(self, target: str, maps: list[MapEntry], region_bytes: int) -> str:
+    def _not_found_detail(self, target: str, maps: list[MapEntry], region_bytes: int,
+                          probed_excluded: bool, found_in_excluded: bool) -> str:
         """Build an evidence-based explanation for why the asset-name scan
         found nothing - instead of always telling the user to raise
         [gsc] max_scan_mb, which is only the right advice if the scan
         actually stopped at that budget. If the scan instead covered every
         eligible byte (region_bytes <= the budget - the common case), that
         advice is actively wrong: raising the budget would change nothing,
-        since nothing was left unscanned. Also reports, quantitatively,
-        how much readable memory was excluded by [gsc] scan_exec=false
-        (also-executable regions) and [gsc] max_region_mb (oversized
-        regions), the two other reasons real script data could be
-        invisible to the scan without the budget ever being the cause.
+        since nothing was left unscanned. When memory was excluded by
+        [gsc] scan_exec=false (also-executable regions) or
+        [gsc] max_region_mb (oversized regions), locate() actually tests
+        whether the asset name is sitting in there (see below) instead of
+        just reporting byte counts and leaving it to guesswork - this
+        reports that tested result, not a guess.
         """
         budget_bytes = int(self.g.max_scan_mb * 1024 * 1024)
         if region_bytes > budget_bytes:
@@ -243,12 +261,19 @@ class GscInjector:
         # otherwise "0 MB of memory was skipped" reads as noise, not
         # actionable evidence.
         if exec_excluded >= 1_000_000:
-            extra += (f" {exec_excluded / 1e6:,.0f} MB of readable memory was skipped because it is also "
-                      "marked executable and [gsc] scan_exec is off (slower, but worth trying if the "
-                      "script data may live there).")
+            extra += (f" {exec_excluded / 1e6:,.0f} MB of readable memory is also marked executable and "
+                      "excluded because [gsc] scan_exec is off.")
         if oversized_excluded >= 1_000_000:
-            extra += (f" {oversized_excluded / 1e6:,.0f} MB was skipped for exceeding [gsc] max_region_mb "
+            extra += (f" {oversized_excluded / 1e6:,.0f} MB was excluded for exceeding [gsc] max_region_mb "
                       f"({self.g.max_region_mb:,.0f} MB per region).")
+        if probed_excluded:
+            if found_in_excluded:
+                extra += (" The asset name WAS found inside that excluded memory when checked just now - "
+                          "enable [gsc] scan_exec and/or raise [gsc] max_region_mb (GSC tab) to include it, "
+                          "then retry. This will make the scan slower.")
+            else:
+                extra += (" The asset name was NOT found in that excluded memory either (checked just now), "
+                          "so enabling [gsc] scan_exec or raising [gsc] max_region_mb would not help.")
         return (f"'{target}' not found in game memory: {extent}.{extra} Also confirm a multiplayer map/lobby "
                 "is actually loaded on the console right now - script assets only exist in memory while "
                 "their fastfile is loaded.")
@@ -324,7 +349,19 @@ class GscInjector:
         needle = target.encode() + b"\0"
         names = self._scan(d, pid, regions, [needle], 1, progress, 3, 45, "Pass 1/2 (asset name)")[needle]
         if not names:
-            raise GscInjectError(self._not_found_detail(target, maps, region_bytes))
+            excluded = self._excluded_regions(maps)
+            probed_excluded = bool(excluded)
+            found_in_excluded = False
+            if probed_excluded:
+                excluded_bytes = sum(r.size for r in excluded)
+                progress(45, f"Not found in {region_bytes / 1e6:,.0f} MB of eligible memory; testing "
+                            f"{excluded_bytes / 1e6:,.0f} MB normally excluded by scan_exec/max_region_mb "
+                            "for the asset name, instead of guessing")
+                probe_hits = self._scan(d, pid, excluded, [needle], 1, progress, 45, 46,
+                                        "Pass 1b (checking excluded regions)")[needle]
+                found_in_excluded = bool(probe_hits)
+            raise GscInjectError(self._not_found_detail(target, maps, region_bytes, probed_excluded,
+                                                        found_in_excluded))
         progress(46, f"Name found at {len(names)} address(es): " + ", ".join(f"{a:#x}" for a in names[:6]))
         no = int(self.g.name_offset)
         ptr_needles = {struct.pack("<Q", a): a for a in names}
