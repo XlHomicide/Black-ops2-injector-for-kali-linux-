@@ -31,6 +31,7 @@ from ..gsc_inject import GscInjectError, GscInjector
 from ..gsc_loaders import DeadOpsError, DeadOpsTransfer
 from ..gsc_scripts import Kind as GscKind, ScriptCollection, analyze as analyze_gsc, make_beacon, splice_beacon
 from ..injector import ConsoleStatus, InjectError, Injector
+from .. import menu_library
 from .theme import STYLESHEET, COLORS
 
 log = logging.getLogger("bo2inject.gui")
@@ -327,6 +328,7 @@ class MainWindow(QMainWindow):
         self.right_tabs = QTabWidget()
         self.right_tabs.addTab(g_pl, "Mod menu payload (.prx / .elf)")
         self.right_tabs.addTab(self._build_gsc_tab(), "GSC injector")
+        self.right_tabs.addTab(self._build_menu_library_tab(), "Menu library")
         rl.addWidget(self.right_tabs, 1)
         split.addWidget(right)
         split.setSizes([430, 720])
@@ -540,6 +542,183 @@ class MainWindow(QMainWindow):
         gsc_split.addWidget(bottom_scroll)
         gsc_split.setSizes([160, 480])  # user-resizable; this is only the initial split
         return w
+
+    # ------------------------------------------------------------ menu library --
+    def _build_menu_library_tab(self) -> QWidget:
+        w = QGroupBox("SPOMEN menu library (github.com/aban-waleed/SPOMEN)")
+        lay = QVBoxLayout(w)
+        note = QLabel("Browse menu packs from a local SPOMEN checkout. SPOMEN's library files are "
+                      "third-party and not bundled with this project - clone it yourself "
+                      "(git clone https://github.com/aban-waleed/SPOMEN) and point this at its "
+                      "library/ folder.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        lay.addWidget(note)
+
+        root_row = QHBoxLayout()
+        self.menulib_root = QLineEdit(self.cfg.menu_library)
+        self.menulib_root.setPlaceholderText("/path/to/SPOMEN/library")
+        self.menulib_root.editingFinished.connect(self._on_menulib_root_changed)
+        root_browse = QPushButton("Browse…")
+        root_browse.clicked.connect(self.on_menulib_browse_root)
+        root_rescan = QPushButton("Rescan")
+        root_rescan.clicked.connect(self.on_menulib_rescan)
+        root_row.addWidget(QLabel("Library root"))
+        root_row.addWidget(self.menulib_root, 1)
+        root_row.addWidget(root_browse)
+        root_row.addWidget(root_rescan)
+        lay.addLayout(root_row)
+
+        mode_row = QHBoxLayout()
+        self.menulib_mode = QComboBox()
+        self.menulib_mode.addItem("Multiplayer", "mp")
+        self.menulib_mode.addItem("Zombies", "zm")
+        self.menulib_mode.addItem("Game Modes", "gm")
+        self.menulib_mode.currentIndexChanged.connect(self._refresh_menulib_pack_table)
+        mode_row.addWidget(QLabel("Mode"))
+        mode_row.addWidget(self.menulib_mode)
+        mode_row.addStretch(1)
+        self.menulib_status = QLabel("")
+        self.menulib_status.setObjectName("muted")
+        mode_row.addWidget(self.menulib_status)
+        lay.addLayout(mode_row)
+
+        split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+
+        self.menulib_table = QTableWidget(0, 4)
+        self.menulib_table.setHorizontalHeaderLabels(["Pack", "Files", "Size", "Status"])
+        self.menulib_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.menulib_table.verticalHeader().setVisible(False)
+        self.menulib_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.menulib_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.menulib_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.menulib_table.setMinimumHeight(110)
+        self.menulib_table.itemSelectionChanged.connect(self._on_menulib_pack_selected)
+        split.addWidget(self.menulib_table)
+
+        details = QWidget()
+        dlay = QVBoxLayout(details)
+        dlay.setContentsMargins(0, 4, 0, 0)
+        dlay.addWidget(QLabel("Notes"))
+        self.menulib_notes = QPlainTextEdit()
+        self.menulib_notes.setReadOnly(True)
+        self.menulib_notes.setObjectName("mono")
+        self.menulib_notes.setMaximumHeight(110)
+        dlay.addWidget(self.menulib_notes)
+        dlay.addWidget(QLabel("Files in this pack (double-click, or select and click Load, to use one)"))
+        self.menulib_files = QTableWidget(0, 2)
+        self.menulib_files.setHorizontalHeaderLabels(["Target slot", "Status"])
+        self.menulib_files.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.menulib_files.verticalHeader().setVisible(False)
+        self.menulib_files.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.menulib_files.setSelectionBehavior(QTableWidget.SelectRows)
+        self.menulib_files.setSelectionMode(QTableWidget.SingleSelection)
+        self.menulib_files.itemDoubleClicked.connect(lambda _i: self.on_menulib_load_selected())
+        dlay.addWidget(self.menulib_files, 1)
+        self.btn_menulib_load = QPushButton("Load selected file into GSC tab")
+        self.btn_menulib_load.clicked.connect(self.on_menulib_load_selected)
+        self.btn_menulib_load.setEnabled(False)
+        dlay.addWidget(self.btn_menulib_load)
+        split.addWidget(details)
+        split.setSizes([160, 280])
+        lay.addWidget(split, 1)
+
+        self._menulib_packs: dict[str, list] = {"mp": [], "zm": [], "gm": []}
+        self._refresh_menu_library()
+        return w
+
+    def _on_menulib_root_changed(self) -> None:
+        self.cfg.menu_library = self.menulib_root.text().strip()
+        self._save_config()
+        self._refresh_menu_library()
+
+    def on_menulib_browse_root(self) -> None:
+        start = self.menulib_root.text().strip() or str(Path.home())
+        d = QFileDialog.getExistingDirectory(self, "Select SPOMEN's library/ folder", start)
+        if d:
+            self.menulib_root.setText(d)
+            self._on_menulib_root_changed()
+
+    def on_menulib_rescan(self) -> None:
+        self.cfg.menu_library = self.menulib_root.text().strip()
+        self._refresh_menu_library()
+
+    def _refresh_menu_library(self) -> None:
+        root = self.menulib_root.text().strip()
+        self._menulib_packs = menu_library.scan(root)
+        total = sum(len(v) for v in self._menulib_packs.values())
+        if not root:
+            self.menulib_status.setText("No library root set - see the note above")
+        elif total == 0:
+            self.menulib_status.setText(f"'{root}' has no mp/zm/gm menu packs - check the path")
+        else:
+            counts = ", ".join(f"{menu_library.MODE_LABELS[m]}: {len(v)}" for m, v in self._menulib_packs.items())
+            self.menulib_status.setText(f"{total} packs found ({counts})")
+        self._refresh_menulib_pack_table()
+
+    def _refresh_menulib_pack_table(self) -> None:
+        mode = self.menulib_mode.currentData() or "mp"
+        packs = self._menulib_packs.get(mode, [])
+        self.menulib_table.setRowCount(len(packs))
+        for row, pack in enumerate(packs):
+            self.menulib_table.setItem(row, 0, QTableWidgetItem(pack.name))
+            self.menulib_table.setItem(row, 1, QTableWidgetItem(str(len(pack.scripts))))
+            self.menulib_table.setItem(row, 2, QTableWidgetItem(f"{pack.total_bytes:,} B"))
+            status = "OK" if not pack.has_problems else f"{sum(1 for s in pack.scripts if not s.valid)} issue(s)"
+            item = QTableWidgetItem(status)
+            if pack.has_problems:
+                item.setForeground(QColor(COLORS["warn"]))
+            self.menulib_table.setItem(row, 3, item)
+            for col in range(4):
+                self.menulib_table.item(row, col).setData(Qt.UserRole, pack)
+        self.menulib_notes.setPlainText("")
+        self.menulib_files.setRowCount(0)
+        self.btn_menulib_load.setEnabled(False)
+
+    def _selected_menulib_pack(self):
+        rows = self.menulib_table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        return self.menulib_table.item(rows[0].row(), 0).data(Qt.UserRole)
+
+    def _on_menulib_pack_selected(self) -> None:
+        pack = self._selected_menulib_pack()
+        self.menulib_files.setRowCount(0)
+        self.btn_menulib_load.setEnabled(False)
+        if pack is None:
+            self.menulib_notes.setPlainText("")
+            return
+        self.menulib_notes.setPlainText(pack.notes or "(no NOTES.txt in this pack)")
+        self.menulib_files.setRowCount(len(pack.scripts))
+        for row, s in enumerate(pack.scripts):
+            self.menulib_files.setItem(row, 0, QTableWidgetItem(s.target))
+            status = QTableWidgetItem("OK" if s.valid else f"UNSUPPORTED: {s.problem}")
+            if not s.valid:
+                status.setForeground(QColor(COLORS["bad"]))
+            self.menulib_files.setItem(row, 1, status)
+            self.menulib_files.item(row, 0).setData(Qt.UserRole, s)
+        if pack.scripts:
+            self.menulib_files.selectRow(0)
+        self.btn_menulib_load.setEnabled(bool(pack.valid_scripts))
+
+    def on_menulib_load_selected(self) -> None:
+        rows = self.menulib_files.selectionModel().selectedRows()
+        if not rows:
+            return
+        script = self.menulib_files.item(rows[0].row(), 0).data(Qt.UserRole)
+        if script is None:
+            return
+        if not script.valid:
+            QMessageBox.warning(self, "Cannot load", f"'{script.target}' is unsupported: {script.problem}")
+            return
+        self.gsc_target.setText(script.target)
+        self.gsc_collection.add(script.path)
+        self._refresh_gsc_table()
+        self._select_gsc_row(script.path)
+        self.right_tabs.setCurrentIndex(1)  # jump to the GSC injector tab
+        log.info("Loaded '%s' from menu library pack into the GSC tab (replaces %s)",
+                script.path.name, script.target)
 
     # ------------------------------------------------------------ logging --
     def _hook_logging(self) -> None:

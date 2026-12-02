@@ -69,6 +69,12 @@ poll_interval = 1.0
 
 [paths]
 payload_dir = "~/bo2-payloads"
+# Local checkout of SPOMEN's (github.com/aban-waleed/SPOMEN) library/
+# folder, to browse its bundled menu packs from the GSC tab. Not bundled
+# with this project (third-party files) - clone it yourself, e.g.:
+#   git clone https://github.com/aban-waleed/SPOMEN ~/SPOMEN
+# then set this to "~/SPOMEN/library". Empty = the picker shows nothing.
+menu_library = ""
 
 # Game profiles. Title IDs are NOT hard-required: the app also identifies the
 # game by the TITLE field of its PARAM.SFO matching one of `title_match`, and

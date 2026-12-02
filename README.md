@@ -290,6 +290,28 @@ game's memory (over ps4debug) for the joined marker. A hit is strong evidence th
 miss is reported as "not observed" (never as proof of failure), because whether the PS4 port keeps
 script strings as plain readable bytes is not documented.
 
+### Menu library (SPOMEN, optional)
+
+The **Menu library** tab browses bundled menu packs from a local checkout of
+[SPOMEN](https://github.com/aban-waleed/SPOMEN) (github.com/aban-waleed/SPOMEN), a separate BO2 PS4
+injector that ships a large collection of third-party community menus, already converted to PS4-format
+compiled GSC. SPOMEN's library files are **not bundled with this project** - many are third-party work
+SPOMEN collected, not its own, and are large binary files that don't belong in this repository. To use it:
+
+```sh
+git clone https://github.com/aban-waleed/SPOMEN ~/SPOMEN
+```
+
+Then, in the Menu library tab, set **Library root** to `~/SPOMEN/library` (or **Browse…** to it) and
+click **Rescan**. The tab lists every pack found under `library/{mp,zm,gm}/<name>/`, grouped by mode
+(Multiplayer / Zombies / Game Modes); selecting one shows its `NOTES.txt` and every `.gsc` file inside it
+with the exact asset slot it replaces (e.g. `maps/mp/gametypes/_clientids.gsc`) and whether this project's
+own parser accepts it as valid compiled T6 GSC - a pack is never reported as available, and no file is
+ever reported as usable, unless it is actually present and parses correctly. Double-click a file (or
+select it and click **Load selected file into GSC tab**) to load it straight into the existing GSC tab,
+with **Replace asset** set to that file's own target slot - from there, injection works exactly as
+described above (direct memory patch or DeadOps), with every existing check still applied.
+
 ### Payload manifest (optional, recommended)
 Put a `<file>.manifest.json` next to the payload:
 ```json
@@ -401,6 +423,7 @@ ps4-bo2-injector/
 │   ├── gsc_compiler.py    gsc-tool wrapper for .gsc source
 │   ├── gsc_scripts.py     multi-file manager, per-file compatibility report, beacon builder
 │   ├── gsc_loaders.py     DeadOps file-drop + log-verified transfer (third-party plugin)
+│   ├── menu_library.py    browses a local SPOMEN checkout's bundled menu packs (not bundled here)
 │   ├── formats/gsc.py     T6 gscobj header parser/validator
 │   ├── history.py         JSONL injection history
 │   ├── logsetup.py        rotating log + GUI log bridge

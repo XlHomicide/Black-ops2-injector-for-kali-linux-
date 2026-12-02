@@ -124,6 +124,11 @@ class Config:
     games: dict[str, GameProfile] = field(default_factory=dict)
     known_issues: list[KnownIssue] = field(default_factory=list)
     payload_dir: str = "~/bo2-payloads"
+    # Local checkout of SPOMEN's (github.com/aban-waleed/SPOMEN) library/
+    # folder, for browsing its bundled menu packs from the GSC tab - see
+    # menu_library.py. Empty by default: SPOMEN's third-party library files
+    # are not bundled with this project.
+    menu_library: str = ""
     source: Path | None = None
 
     @property
@@ -196,6 +201,7 @@ def load(path: Path | None = None) -> Config:
     _fill(cfg.gsc, data.get("gsc"))
     _fill(cfg.deadops, data.get("deadops"))
     cfg.payload_dir = data.get("paths", {}).get("payload_dir", cfg.payload_dir)
+    cfg.menu_library = data.get("paths", {}).get("menu_library", cfg.menu_library)
     for key, g in data.get("games", {}).items():
         cfg.games[key] = _fill(GameProfile(key=key, name=g.get("name", key)), g)
     for ki in data.get("known_issues", []):
@@ -233,7 +239,8 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     lines += _table("ps4debug", cfg.ps4debug)
     lines += _table("gsc", cfg.gsc)
     lines += _table("deadops", cfg.deadops)
-    lines += ["[paths]", f"payload_dir = {_toml_val(cfg.payload_dir)}", ""]
+    lines += ["[paths]", f"payload_dir = {_toml_val(cfg.payload_dir)}",
+              f"menu_library = {_toml_val(cfg.menu_library)}", ""]
     for key, g in cfg.games.items():
         lines += _table(f"games.{key}", g, skip=("key",))
     for ki in cfg.known_issues:

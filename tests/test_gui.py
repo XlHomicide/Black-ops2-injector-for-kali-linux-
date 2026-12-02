@@ -594,6 +594,62 @@ def test_gsc_invalid_file_reported_not_crashed(qapp, cfg, tmp_path):
         win.close()
 
 
+# --------------------------------------------------------- menu library --
+def test_menu_library_tab_lists_packs_and_loads_into_gsc_tab(qapp, cfg, tmp_path):
+    """End-to-end against a small synthetic SPOMEN-shaped library (not the
+    real clone, which may not exist on every machine running this suite):
+    the tab must list packs per mode, show a selected pack's notes/files,
+    and loading a file must route into the EXISTING GSC workflow (gsc_path/
+    gsc_target/gsc_collection/on_gsc_load), not a separate code path."""
+    pack_dir = tmp_path / "mp" / "Test Pack"
+    (pack_dir / "maps" / "mp" / "gametypes").mkdir(parents=True)
+    script = build_t6(seed=99)
+    (pack_dir / "maps" / "mp" / "gametypes" / "_clientids.gsc").write_bytes(script)
+    (pack_dir / "NOTES.txt").write_text("Test Pack  [Multiplayer]\nSynthetic test pack.\n")
+
+    win = MainWindow(cfg)
+    try:
+        win.menulib_root.setText(str(tmp_path))
+        win._on_menulib_root_changed()
+        assert "1 packs found" in win.menulib_status.text(), win.menulib_status.text()
+        assert win.menulib_table.rowCount() == 1
+        assert win.menulib_table.item(0, 0).text() == "Test Pack"
+
+        win.menulib_table.selectRow(0)
+        assert "Synthetic test pack." in win.menulib_notes.toPlainText()
+        assert win.menulib_files.rowCount() == 1
+        assert win.menulib_files.item(0, 0).text() == "maps/mp/gametypes/_clientids.gsc"
+        assert win.btn_menulib_load.isEnabled()
+
+        win.menulib_files.selectRow(0)
+        win.on_menulib_load_selected()
+        assert win.right_tabs.currentIndex() == 1, "must switch to the GSC injector tab"
+        assert win.gsc_target.text() == "maps/mp/gametypes/_clientids.gsc"
+        assert win.gsc_data == script, "the GSC tab must actually hold the pack's own file content"
+    finally:
+        win.close()
+
+
+def test_menu_library_reports_unsupported_file_without_crashing(qapp, cfg, tmp_path):
+    pack_dir = tmp_path / "zm" / "Broken Pack"
+    (pack_dir / "maps" / "mp" / "gametypes_zm").mkdir(parents=True)
+    (pack_dir / "maps" / "mp" / "gametypes_zm" / "_clientids.gsc").write_bytes(b"not compiled at all")
+
+    win = MainWindow(cfg)
+    try:
+        win.menulib_root.setText(str(tmp_path))
+        win._on_menulib_root_changed()
+        win.menulib_mode.setCurrentIndex(1)  # Zombies
+        assert win.menulib_table.rowCount() == 1
+        assert "issue" in win.menulib_table.item(0, 3).text()
+
+        win.menulib_table.selectRow(0)
+        assert "UNSUPPORTED" in win.menulib_files.item(0, 1).text()
+        assert not win.btn_menulib_load.isEnabled(), "a pack with no valid script must not offer Load"
+    finally:
+        win.close()
+
+
 # --------------------------------------------------------- disconnection --
 def test_operation_after_console_disappears_reports_error(qapp, cfg, sim):
     """A PS4 disconnection mid-operation must surface as a reported error,
