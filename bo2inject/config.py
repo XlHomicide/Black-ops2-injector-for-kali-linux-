@@ -50,7 +50,7 @@ class GscCfg:
     target_script: str = "maps/mp/gametypes/_clientids.gsc"
     compiler: str = "gsc-tool"
     compiler_args: list[str] = field(default_factory=lambda: ["-m", "comp", "-g", "t6", "-s", "pc", "{input}"])
-    name_offset: int = 0
+    name_offset: int = -1
     buffer_offset: int = -1
     len_offset: int = -1
     asset_address: int = 0

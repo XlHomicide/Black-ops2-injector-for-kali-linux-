@@ -31,7 +31,7 @@ target_script = "maps/mp/gametypes/_clientids.gsc"
 compiler = "gsc-tool"
 compiler_args = ["-m", "comp", "-g", "t6", "-s", "pc", "{input}"]
 # Asset header layout. -1 = detect automatically from live memory (recommended).
-name_offset = 0
+name_offset = -1
 buffer_offset = -1
 len_offset = -1
 # Skip the memory search by giving the asset header address (only from a

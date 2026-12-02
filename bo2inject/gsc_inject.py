@@ -282,58 +282,80 @@ class GscInjector:
     # ------------------------------------------------------------- locate --
     def validate_at(self, d: PS4Debug, pid: int, maps: list[MapEntry], struct_addr: int,
                     target: str) -> ScriptAsset | None:
-        no = int(self.g.name_offset)
+        """Check whether `struct_addr` is the base of a ScriptParseTree-like
+        struct for `target`: a name pointer, a length, and a buffer pointer
+        (live T6 GSC magic). Nothing about the real PS4 layout is assumed:
+        for each of name_offset/buffer_offset/len_offset left at -1 ("auto"
+        - see config.toml), every offset in the same bounded window
+        (0, 8, ..., 56 for pointers; 0, 4, ..., 60 for the length) is tried,
+        and a candidate is only accepted once ALL of it is independently
+        confirmed against live memory: the name pointer must point to the
+        exact asset path string, the buffer pointer must point to live
+        bytes starting with the T6 GSC magic, and the length must produce a
+        structurally valid, in-range header. A struct_addr that doesn't
+        actually hold a valid header at ANY offset combination returns
+        None - this never fabricates a match.
+        """
+        name_offs = [int(self.g.name_offset)] if self.g.name_offset >= 0 else list(range(0, 57, 8))
+        want = target.encode() + b"\0"
         try:
             raw = d.read_memory(pid, struct_addr, 64)
         except PS4DebugError:
             return None
-        name_ptr = _q(raw, no)
-        want = target.encode() + b"\0"
-        if not self._readable(maps, name_ptr, len(want)):
-            return None
-        try:
-            if d.read_memory(pid, name_ptr, len(want)) != want:
-                return None
-        except PS4DebugError:
-            return None
-
-        name_span = set(range(no, no + 8))
-        buf_offs = [int(self.g.buffer_offset)] if self.g.buffer_offset >= 0 else \
-            [o for o in range(0, 57, 8) if o not in name_span]
-        buffers = []
-        for bo in buf_offs:
-            p = _q(raw, bo)
-            if not self._readable(maps, p, gsc.HEADER_SIZE):
+        candidates: list[ScriptAsset] = []
+        for no in name_offs:
+            name_ptr = _q(raw, no)
+            if not self._readable(maps, name_ptr, len(want)):
                 continue
             try:
-                head = d.read_memory(pid, p, gsc.HEADER_SIZE)
+                if d.read_memory(pid, name_ptr, len(want)) != want:
+                    continue
             except PS4DebugError:
                 continue
-            if head.startswith(gsc.MAGIC):
-                buffers.append((bo, p, head))
-        if len(buffers) != 1:
+
+            name_span = set(range(no, no + 8))
+            buf_offs = [int(self.g.buffer_offset)] if self.g.buffer_offset >= 0 else \
+                [o for o in range(0, 57, 8) if o not in name_span]
+            buffers = []
+            for bo in buf_offs:
+                p = _q(raw, bo)
+                if not self._readable(maps, p, gsc.HEADER_SIZE):
+                    continue
+                try:
+                    head = d.read_memory(pid, p, gsc.HEADER_SIZE)
+                except PS4DebugError:
+                    continue
+                if head.startswith(gsc.MAGIC):
+                    buffers.append((bo, p, head))
+            if len(buffers) != 1:
+                continue
+            bo, buf, head = buffers[0]
+            used = name_span | set(range(bo, bo + 8))
+            len_offs = [int(self.g.len_offset)] if self.g.len_offset >= 0 else \
+                [o for o in range(0, 61, 4) if not used & set(range(o, o + 4))]
+            lens = []
+            for lo in len_offs:
+                v = _d(raw, lo)
+                if gsc.HEADER_SIZE < v <= MAX_SCRIPT and self._readable(maps, buf, v):
+                    info = gsc.parse(head, size=v)
+                    if info.ok and v >= info.header.min_size:
+                        lens.append((lo, v, info))
+            if not lens:
+                continue
+            notes = []
+            if len(lens) > 1:
+                # prefer the field between the name and buffer pointers (ScriptParseTree order)
+                between = [x for x in lens if min(no, bo) < x[0] < max(no, bo)]
+                lens = between or sorted(lens, key=lambda x: x[0])
+                notes.append(f"several length candidates; chose +{lens[0][0]} (set [gsc] len_offset to override)")
+            lo, v, info = lens[0]
+            candidates.append(ScriptAsset(struct_addr, target, name_ptr, buf, v, no, lo, bo, info, notes))
+        if len(candidates) != 1:
+            # Zero: nothing validated at this address. More than one: ambiguous
+            # (more than one name_offset guess happened to produce a fully
+            # valid struct here) - refuse to pick one rather than guess.
             return None
-        bo, buf, head = buffers[0]
-        used = name_span | set(range(bo, bo + 8))
-        len_offs = [int(self.g.len_offset)] if self.g.len_offset >= 0 else \
-            [o for o in range(0, 61, 4) if not used & set(range(o, o + 4))]
-        lens = []
-        for lo in len_offs:
-            v = _d(raw, lo)
-            if gsc.HEADER_SIZE < v <= MAX_SCRIPT and self._readable(maps, buf, v):
-                info = gsc.parse(head, size=v)
-                if info.ok and v >= info.header.min_size:
-                    lens.append((lo, v, info))
-        if not lens:
-            return None
-        notes = []
-        if len(lens) > 1:
-            # prefer the field between the name and buffer pointers (ScriptParseTree order)
-            between = [x for x in lens if min(no, bo) < x[0] < max(no, bo)]
-            lens = between or sorted(lens, key=lambda x: x[0])
-            notes.append(f"several length candidates; chose +{lens[0][0]} (set [gsc] len_offset to override)")
-        lo, v, info = lens[0]
-        return ScriptAsset(struct_addr, target, name_ptr, buf, v, no, lo, bo, info, notes)
+        return candidates[0]
 
     def _check_scan_settings(self) -> None:
         """Validate [gsc] scan-tuning values before a scan starts, so a
@@ -385,15 +407,23 @@ class GscInjector:
             raise GscInjectError(self._not_found_detail(target, maps, region_bytes, probed_excluded,
                                                         found_in_excluded))
         progress(46, f"Name found at {len(names)} address(es): " + ", ".join(f"{a:#x}" for a in names[:6]))
-        no = int(self.g.name_offset)
+        # Candidate struct base addresses: for each place a pointer-to-the-
+        # name was found, try every name_offset this struct's name pointer
+        # could plausibly sit at (same auto-search as validate_at() itself
+        # uses for buffer_offset/len_offset) - a wrong guess here will
+        # essentially never also validate a real buffer pointer + magic +
+        # consistent length at that address, so this doesn't need to be
+        # exact up front, only exhaustive within the same bounded window.
+        name_offs = [int(self.g.name_offset)] if self.g.name_offset >= 0 else list(range(0, 57, 8))
         ptr_needles = {struct.pack("<Q", a): a for a in names}
         found: list[ScriptAsset] = []
 
         def check(addr: int, _nd: bytes) -> bool:
-            a = self.validate_at(d, pid, maps, addr - no, target)
-            if a:
-                found.append(a)
-                return True
+            for no in name_offs:
+                a = self.validate_at(d, pid, maps, addr - no, target)
+                if a:
+                    found.append(a)
+                    return True
             return False
 
         self._scan(d, pid, regions, list(ptr_needles), 8, progress, 46, 92, "Pass 2/2 (asset header)", check)

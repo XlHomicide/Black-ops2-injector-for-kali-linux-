@@ -13,7 +13,7 @@ from bo2inject.gsc_compiler import CompileError, compile_source
 from bo2inject.gsc_inject import GscInjectError, GscInjector
 from bo2inject.history import History
 from bo2inject.injector import Injector
-from sim_console import ASSET_ADDR, ORIG_BUF, SimConsole, build_t6
+from sim_console import ASSET_ADDR, NAME_ADDR, ORIG_BUF, SimConsole, build_t6
 
 
 @pytest.fixture
@@ -66,6 +66,54 @@ def test_locate_finds_real_asset_and_skips_decoys(cfg, tmp_path, sim):
     assert (a.name_off, a.len_off, a.buf_off) == (0, 8, 16)
     assert a.buffer == ORIG_BUF and a.length == len(sim.orig_script)
     assert a.header.endian == "little"
+
+
+def test_locate_auto_detects_nonzero_name_offset(cfg, tmp_path, sim):
+    """Regression test for the reported "Found the name ... but no
+    pointer to it validated as a script asset" failure with a raised
+    max_region_mb that still didn't help: that symptom is consistent with
+    the real struct's name pointer NOT being at offset 0, which the code
+    used to assume unconditionally (name_offset defaulted to 0, not -1,
+    contradicting config.toml's own "-1 = detect automatically" comment -
+    buffer_offset/len_offset were already auto-searched, name_offset
+    never was). Build a struct here with the name pointer at +8 instead
+    of +0, and confirm the new default (name_offset=-1, auto) finds it
+    without being told the offset in advance - proving the fix without
+    assuming any specific real PS4 offset."""
+    assert cfg.gsc.name_offset == -1, "the project default must be auto-detect, not a hardcoded 0"
+    # Neutralize the sim's own built-in (offset-0) struct so pass 2 can't
+    # early-stop on it instead of the one this test actually checks.
+    assert sim.mem.write(ASSET_ADDR, struct.pack("<Q", 0xDEADBEEFDEADBEEF))
+
+    alt_struct_addr = 0x200000000 + 0x340000  # elsewhere in the same 4 MB heap region
+    alt_buf_addr = 0x300000000 + 0x140000     # elsewhere in the same 4 MB zone region
+    script = build_t6(seed=21)
+    assert sim.mem.write(alt_buf_addr, script)
+    # Fields spread out and separated by non-zero, non-pointer-looking
+    # filler (0xCC repeated - not a valid address, not a plausible
+    # length) so no OTHER offset within the struct can coincidentally
+    # also look like a valid header: name ptr at +24, buffer ptr at +40,
+    # length at +48 - a layout the project has never assumed anywhere.
+    blob = bytearray(b"\xCC" * 64)
+    struct.pack_into("<Q", blob, 24, NAME_ADDR)
+    struct.pack_into("<Q", blob, 40, alt_buf_addr)
+    struct.pack_into("<I", blob, 48, len(script))
+    assert sim.mem.write(alt_struct_addr, bytes(blob))
+
+    g = gi(cfg, tmp_path)
+    with g._dbg() as d:
+        a = g.locate(d, sim.game_pid, cfg.gsc.target_script, noop)
+    # A brute-force windowed search over a struct whose real name_offset
+    # isn't 0 can legitimately resolve to more than one internally
+    # consistent (struct_addr, name_off) labeling of the SAME underlying
+    # bytes (e.g. base+24/name_off=0 reads identically to base+0/
+    # name_off=24 here) - both describe the same real buffer/length, so
+    # that's what must be correct, not one specific offset label.
+    assert a.name_off != 0 or a.address != alt_struct_addr, \
+        "must not have simply fallen back to assuming name_off=0 at the original base"
+    assert a.buffer == alt_buf_addr, "must resolve to the real buffer address regardless of labeling"
+    assert a.length == len(script), "must resolve to the real length regardless of labeling"
+    assert a.header.ok
 
 
 def test_locate_not_in_memory(cfg, tmp_path, sim):
