@@ -100,10 +100,12 @@ def _free_port() -> int:
 
 
 class SimConsole:
-    def __init__(self, game_running=True, version="01.11", ps4debug_running=False, goldhen=True):
+    def __init__(self, game_running=True, version="01.11", ps4debug_running=False, goldhen=True,
+                game_process_name="eboot.bin"):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.game_running = game_running
+        self.game_process_name = game_process_name
         self.version = version
         self.goldhen = goldhen
         self.game_pid = GAME_PID
@@ -301,14 +303,14 @@ class SimConsole:
                     elif cmd == 0xBDAA0001:
                         procs = [("SceShellUI", 50), ("SceSysCore", 2)]
                         if self.game_running:
-                            procs.append(("eboot.bin", self.game_pid))
+                            procs.append((self.game_process_name, self.game_pid))
                         out = b"".join(n.encode().ljust(32, b"\0") + struct.pack("<i", p) for n, p in procs)
                         c.sendall(u32(OK) + u32(len(procs)) + out)
                     elif cmd == 0xBDAA000A:
                         (pid,) = struct.unpack("<i", body)
                         if pid == self.game_pid and self.game_running:
-                            info = (struct.pack("<i", pid) + b"eboot.bin".ljust(40, b"\0") +
-                                    b"/app0/eboot.bin".ljust(64, b"\0") + TID.encode().ljust(16, b"\0") +
+                            info = (struct.pack("<i", pid) + self.game_process_name.encode().ljust(40, b"\0") +
+                                    f"/app0/{self.game_process_name}".encode().ljust(64, b"\0") + TID.encode().ljust(16, b"\0") +
                                     f"UP0002-{TID}_00-BO2".encode().ljust(64, b"\0"))
                             c.sendall(u32(OK) + info)
                         else:

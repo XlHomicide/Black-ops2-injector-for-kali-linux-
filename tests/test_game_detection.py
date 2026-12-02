@@ -154,6 +154,32 @@ def test_blank_seed_state_with_matching_config_still_works(cfg, sim, tmp_path):
     assert st.title_id == TID
 
 
+def test_game_confirmed_via_title_id_when_process_name_is_not_eboot_bin(cfg, tmp_path):
+    """Reproduces the exact user-reported failure: the game is genuinely
+    running, but its ps4debug process isn't literally named 'eboot.bin'
+    (README calls that "the generic PS4 convention", not a guarantee -
+    some titles/builds register a different name via
+    sceKernelSetProcessName). Alongside a pile of ordinary system
+    processes with no Title ID, detect_process() must still confirm the
+    game by its real CMD_PROC_INFO Title ID - the actual documented
+    ground truth - instead of giving up because no process is named
+    'eboot.bin'."""
+    sim2 = SimConsole(ps4debug_running=True, game_process_name="CODBlackOps2.elf")
+    try:
+        cfg.console.ftp_port, cfg.console.ps4debug_port = sim2.ftp_port, sim2.ps4debug_port
+        cfg.console.binloader_port, cfg.console.klog_port = sim2.binloader_port, sim2.klog_port
+        i = Injector(cfg, cfg.games["bo2"], History(tmp_path / "h.jsonl"))
+        with i._dbg() as d:
+            st = detect_process(d, cfg.games["bo2"], GameState(), ftp_factory=i._ftp)
+        assert st.running is True, st.notes
+        assert st.title_id == TID
+        assert st.pid == sim2.game_pid
+        assert any("confirmed via Title ID, not process name" in n and "CODBlackOps2.elf" in n
+                  for n in st.notes), st.notes
+    finally:
+        sim2.close()
+
+
 def test_game_not_running_is_still_reported_as_not_running(cfg, sim, tmp_path):
     """Must not regress into reporting "mismatch" for a console with no
     game process at all - that is a different, correctly-named state."""
