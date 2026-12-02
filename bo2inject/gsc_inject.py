@@ -211,6 +211,48 @@ class GscInjector:
                 progress(pct, f"{label}: {done / 1e6:,.0f}/{total / 1e6:,.0f} MB ({rate:.1f} MB/s)")
         return hits
 
+    def _not_found_detail(self, target: str, maps: list[MapEntry], region_bytes: int) -> str:
+        """Build an evidence-based explanation for why the asset-name scan
+        found nothing - instead of always telling the user to raise
+        [gsc] max_scan_mb, which is only the right advice if the scan
+        actually stopped at that budget. If the scan instead covered every
+        eligible byte (region_bytes <= the budget - the common case), that
+        advice is actively wrong: raising the budget would change nothing,
+        since nothing was left unscanned. Also reports, quantitatively,
+        how much readable memory was excluded by [gsc] scan_exec=false
+        (also-executable regions) and [gsc] max_region_mb (oversized
+        regions), the two other reasons real script data could be
+        invisible to the scan without the budget ever being the cause.
+        """
+        budget_bytes = int(self.g.max_scan_mb * 1024 * 1024)
+        if region_bytes > budget_bytes:
+            extent = (f"the scan stopped at the [gsc] max_scan_mb budget ({self.g.max_scan_mb:,.0f} MB) "
+                     f"before covering all {region_bytes / 1e6:,.0f} MB of eligible memory - raising it "
+                     "may help")
+        else:
+            extent = (f"the scan covered all {region_bytes / 1e6:,.0f} MB of eligible memory, which is "
+                      f"already under the {self.g.max_scan_mb:,.0f} MB [gsc] max_scan_mb budget, so "
+                      "raising that budget would not change anything")
+        readable = [m for m in maps if (m.prot & PROT_READ) and m.size > 0]
+        cap = int(self.g.max_region_mb * 1024 * 1024)
+        exec_excluded = sum(m.size for m in readable if (m.prot & PROT_EXEC) and not self.g.scan_exec)
+        oversized_excluded = sum(m.size for m in readable
+                                 if not ((m.prot & PROT_EXEC) and not self.g.scan_exec) and m.size > cap)
+        extra = ""
+        # Only mention these if they would round to at least 1 MB -
+        # otherwise "0 MB of memory was skipped" reads as noise, not
+        # actionable evidence.
+        if exec_excluded >= 1_000_000:
+            extra += (f" {exec_excluded / 1e6:,.0f} MB of readable memory was skipped because it is also "
+                      "marked executable and [gsc] scan_exec is off (slower, but worth trying if the "
+                      "script data may live there).")
+        if oversized_excluded >= 1_000_000:
+            extra += (f" {oversized_excluded / 1e6:,.0f} MB was skipped for exceeding [gsc] max_region_mb "
+                      f"({self.g.max_region_mb:,.0f} MB per region).")
+        return (f"'{target}' not found in game memory: {extent}.{extra} Also confirm a multiplayer map/lobby "
+                "is actually loaded on the console right now - script assets only exist in memory while "
+                "their fastfile is loaded.")
+
     # ------------------------------------------------------------- locate --
     def validate_at(self, d: PS4Debug, pid: int, maps: list[MapEntry], struct_addr: int,
                     target: str) -> ScriptAsset | None:
@@ -277,14 +319,12 @@ class GscInjector:
             raise GscInjectError(f"[gsc] asset_address {int(self.g.asset_address):#x} does not hold a valid "
                                  f"'{target}' asset in this process. Clear it to use automatic search.")
         regions = self._regions(maps)
-        progress(3, f"Searching {len(regions)} readable regions ({sum(r.size for r in regions) / 1e6:,.0f} MB) "
-                    f"for '{target}'")
+        region_bytes = sum(r.size for r in regions)
+        progress(3, f"Searching {len(regions)} readable regions ({region_bytes / 1e6:,.0f} MB) for '{target}'")
         needle = target.encode() + b"\0"
         names = self._scan(d, pid, regions, [needle], 1, progress, 3, 45, "Pass 1/2 (asset name)")[needle]
         if not names:
-            raise GscInjectError(
-                f"'{target}' not found in game memory. Is a multiplayer map/lobby loaded? (Script assets are "
-                "only in memory while their fastfile is loaded.) Raise [gsc] max_scan_mb if it was hit.")
+            raise GscInjectError(self._not_found_detail(target, maps, region_bytes))
         progress(46, f"Name found at {len(names)} address(es): " + ", ".join(f"{a:#x}" for a in names[:6]))
         no = int(self.g.name_offset)
         ptr_needles = {struct.pack("<Q", a): a for a in names}

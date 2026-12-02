@@ -68,7 +68,11 @@ title_match = ["Black Ops II", "Black Ops 2"]
 # Not confirmed for every region. Add your own ID here once detected.
 title_ids = ["CUSA57548"]
 supported_versions = ["01.11"]
-process_names = ["eboot.bin"]
+# "codmp.elf": confirmed on one real PS4 console via the Title-ID fallback
+# (process not named "eboot.bin" but its own CMD_PROC_INFO Title ID matched
+# CUSA57548) - see game.py's detect_process(). Keeping "eboot.bin" too since
+# that's still the generic PS4 convention for other builds/firmwares.
+process_names = ["eboot.bin", "codmp.elf"]
 
 # Payloads known to be broken/unsafe, by SHA-256.
 # [[known_issues]]

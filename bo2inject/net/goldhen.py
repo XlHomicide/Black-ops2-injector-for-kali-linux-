@@ -165,6 +165,21 @@ class GoldHENFTP:
                 raise
             return None
 
+    def try_read_detail(self, path: str, max_bytes: int = 1024 * 1024) -> tuple[bytes | None, str]:
+        """Same as try_read(), but also returns the FTP server's own error
+        text (e.g. "550 No such file or directory" vs "550 Permission
+        denied") instead of discarding it - callers that only ever saw a
+        bare None couldn't tell "file genuinely absent here" (routine; a
+        caller may probe several candidate paths) apart from "the server
+        refused to let me read it" (worth surfacing to the user).
+        """
+        try:
+            return self.read(path, max_bytes), ""
+        except GoldHENError as e:
+            if "connection lost" in str(e):
+                raise
+            return None, str(e)
+
     def write(self, path: str, data: bytes) -> None:
         self._wrap(f"STOR {path}", self._f().storbinary, f"STOR {path}", io.BytesIO(data))
 

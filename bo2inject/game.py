@@ -99,15 +99,20 @@ def _matches(profile: GameProfile, title_id: str, title: str) -> bool:
     return any(m.lower() in tl for m in profile.title_match)
 
 
-def _read_sfo(ftp: GoldHENFTP, path: str) -> dict | None:
-    raw = ftp.try_read(path, max_bytes=256 * 1024)
+def _read_sfo(ftp: GoldHENFTP, path: str) -> tuple[dict | None, str]:
+    """Returns (parsed param.sfo or None, a human-readable reason for None -
+    the FTP server's own error text, or a parse error - empty string on
+    success). Callers that only need the dict can ignore the second value;
+    detect_via_ftp() surfaces it instead of guessing "permissions, or a
+    different layout" when it genuinely doesn't know which applies."""
+    raw, detail = ftp.try_read_detail(path, max_bytes=256 * 1024)
     if raw is None:
-        return None
+        return None, detail
     try:
-        return sfo.parse(raw)
+        return sfo.parse(raw), ""
     except sfo.SFOError as e:
         log.warning("bad PARAM.SFO at %s: %s", path, e)
-        return None
+        return None, f"param.sfo at {path} is corrupt/unparseable: {e}"
 
 
 def _candidate_ids(names: list[str], suffix: str = "") -> list[str]:
@@ -131,13 +136,16 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
         st.notes.append(f"cannot list {PFSMNT}: {e}")
     for tid in _candidate_ids(mounted_names, "-app0"):
         meta = None
+        last_detail = ""
         for mount in (f"{tid}-patch0", f"{tid}-app0"):
             if mount in mounted_names:
                 path = f"{PFSMNT}/{mount}/sce_sys/param.sfo"
-                meta = _read_sfo(ftp, path)
+                meta, detail = _read_sfo(ftp, path)
                 if meta:
                     st.version_source = path
                     break
+                if detail:
+                    last_detail = f"{path}: {detail}"
         title = str(meta.get("TITLE", "")) if meta else ""
         if _matches(profile, tid, title):
             st.installed = st.mounted = True
@@ -146,9 +154,10 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
                 st.version = sfo.normalize_version(str(meta.get("APP_VER", "")))
                 st.content_id = str(meta.get("CONTENT_ID", ""))
             else:
+                reason = last_detail or "no param.sfo found at either of its mount paths"
                 st.notes.append(f"{tid} is mounted but its param.sfo could not be read/parsed over FTP "
-                                "(permissions, or a different layout) - Title/Version/PID will show as "
-                                "unknown until ps4debug confirms the running process.")
+                                f"({reason}) - Title/Version/PID will show as unknown until ps4debug "
+                                "confirms the running process.")
             return st
     # 2) installed but not mounted
     try:
@@ -163,7 +172,7 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
               [t for t in installed if t not in profile.title_ids]
     for tid in ordered:
         path = f"{APPMETA}/{tid}/param.sfo"
-        meta = _read_sfo(ftp, path)
+        meta, detail = _read_sfo(ftp, path)
         title = str(meta.get("TITLE", "")) if meta else ""
         if _matches(profile, tid, title):
             st.installed = True
@@ -173,9 +182,10 @@ def detect_via_ftp(ftp: GoldHENFTP, profile: GameProfile) -> GameState:
                 st.version_source = path + " (installed metadata; may show base version)"
                 st.content_id = str(meta.get("CONTENT_ID", ""))
             else:
+                reason = detail or f"no param.sfo found at {path}"
                 st.notes.append(f"{tid} is installed but its param.sfo could not be read/parsed over FTP "
-                                "- Title/Version will show as unknown until ps4debug confirms the running "
-                                "process.")
+                                f"({reason}) - Title/Version will show as unknown until ps4debug confirms "
+                                "the running process.")
             return st
     return st
 
@@ -187,7 +197,7 @@ def _lookup_title_for_id(ftp: GoldHENFTP, tid: str) -> tuple[str, str, str]:
     empty if the lookup didn't find/parse a param.sfo."""
     for path in (f"{PFSMNT}/{tid}-patch0/sce_sys/param.sfo", f"{PFSMNT}/{tid}-app0/sce_sys/param.sfo",
                 f"{APPMETA}/{tid}/param.sfo"):
-        meta = _read_sfo(ftp, path)
+        meta, _detail = _read_sfo(ftp, path)
         if meta:
             return (str(meta.get("TITLE", "")), sfo.normalize_version(str(meta.get("APP_VER", ""))), path)
     return "", "", ""

@@ -74,6 +74,35 @@ def test_locate_not_in_memory(cfg, tmp_path, sim):
         gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
 
 
+def test_locate_not_found_message_says_budget_was_not_the_cause(cfg, tmp_path, sim):
+    """Regression test for the reported case where the scan reached
+    114/114 MB (100% of eligible memory) well under the default 4096 MB
+    [gsc] max_scan_mb budget, yet the old message always said "Raise
+    [gsc] max_scan_mb if it was hit" regardless. That advice is wrong
+    whenever the scan actually covered everything eligible - raising the
+    budget changes nothing in that case. The message must say so plainly,
+    not repeat generic advice that evidence already rules out."""
+    cfg.gsc.target_script = "maps/mp/does_not_exist.gsc"
+    with pytest.raises(GscInjectError) as exc:
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+    msg = str(exc.value)
+    assert "would not change anything" in msg, msg
+    assert "stopped at the [gsc] max_scan_mb budget" not in msg, msg
+
+
+def test_locate_not_found_message_says_budget_was_hit(cfg, tmp_path, sim):
+    """Opposite case: when the eligible memory genuinely exceeds the
+    configured budget, the scan stops early and raising the budget IS
+    the right advice - the message must say that instead."""
+    cfg.gsc.target_script = "maps/mp/does_not_exist.gsc"
+    cfg.gsc.max_scan_mb = 0.001  # force region_bytes > budget
+    with pytest.raises(GscInjectError) as exc:
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+    msg = str(exc.value)
+    assert "stopped at the [gsc] max_scan_mb budget" in msg, msg
+    assert "raising it may help" in msg, msg
+
+
 def test_bad_configured_address_rejected(cfg, tmp_path, sim):
     cfg.gsc.asset_address = ASSET_ADDR + 8
     with pytest.raises(GscInjectError, match="does not hold a valid"):

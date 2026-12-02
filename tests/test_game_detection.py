@@ -143,6 +143,24 @@ def test_mounted_but_unreadable_param_sfo_notes_why_title_is_blank(cfg, sim, tmp
     assert any("could not be read/parsed" in n for n in st.notes), st.notes
 
 
+def test_mounted_but_missing_param_sfo_reports_real_ftp_error(cfg, sim, tmp_path):
+    """Companion to the 'unreadable param.sfo' test above: when the file
+    is simply absent (not just corrupt), the note must carry the FTP
+    server's own error text (e.g. '550 ...'), not the old generic guess
+    "(permissions, or a different layout)" which couldn't actually tell
+    the two cases apart."""
+    for mount in ("patch0", "app0"):
+        sfo_path = sim.root / f"mnt/sandbox/pfsmnt/{TID}-{mount}/sce_sys/param.sfo"
+        assert sfo_path.exists()
+        sfo_path.unlink()
+    i = Injector(cfg, cfg.games["bo2"], History(tmp_path / "h.jsonl"))
+    with i._ftp() as ftp:
+        st = detect_via_ftp(ftp, cfg.games["bo2"])
+    assert st.mounted and st.title_id == TID
+    assert any("param.sfo" in n and ("550" in n or "No such file" in n or "Error" in n) for n in st.notes), st.notes
+    assert not any("permissions, or a different layout" in n for n in st.notes), st.notes
+
+
 def test_blank_seed_state_with_matching_config_still_works(cfg, sim, tmp_path):
     """Sanity check: when the configured title_ids DOES match (the common
     case), detection must keep working exactly as before - this fix must
