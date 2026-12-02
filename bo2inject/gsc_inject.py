@@ -311,6 +311,110 @@ class GscInjector:
             progress(6, f"DB lookup failed ({e}); falling back to memory scan")
             return None
 
+    # ------------------------------------------------- direct magic scan --
+    # Adapted from SPOMEN's GscSpy.Scan() (src/SPOMEN.Core/GscSpy.cs), which
+    # locates loaded scripts for its library browser by scanning memory
+    # directly for the T6 GSC magic, then reading the script's OWN embedded
+    # name from right after its header - never by searching for a separate
+    # wrapper struct that holds a literal pointer to the name string.
+    #
+    # This is the likely explanation for "found the name but no pointer to
+    # it validated": the name Pass 1 finds is genuine, but it is the name
+    # EMBEDDED AS DATA inside the loaded script's own buffer (this
+    # project's own gsc.py header format already documents this: offset
+    # 0x30 is "name (string pool offset)" - the compiled object carries its
+    # own canonical name). Nothing need "point to" that embedded string as
+    # a separate absolute pointer - xensik/gsc-tool's own documentation of
+    # the T6/"arc" engine family states every such engine resolves assets
+    # PURELY BY HASH, not by a name-string pointer sitting in the asset
+    # record - so Pass 2's search for "a pointer to this exact name
+    # string" can legitimately never find anything, no matter how
+    # exhaustively name_offset/buffer_offset/len_offset are searched,
+    # because no such pointer may exist in that form at all.
+    #
+    # This method instead finds the live buffer directly (by magic bytes
+    # + its own embedded name, read at the EXACT offset this project's own
+    # header parser reports - GscHeader.name - rather than SPOMEN's rougher
+    # flat "+64" assumption, which only holds when that field is 0), then
+    # searches for pointers to THAT BUFFER's address instead of to the name
+    # string - something the game must genuinely dereference to run the
+    # script, and so far more likely to exist as a literal pointer than a
+    # name reference is.
+    def _find_via_magic_scan(self, d: PS4Debug, pid: int, maps: list[MapEntry], target: str,
+                             progress: Progress) -> ScriptAsset | None:
+        regions = self._regions(maps)
+        progress(4, f"Also scanning {len(regions)} regions for live T6 GSC data directly (no name pointer "
+                    "assumed)")
+        want = target.encode()
+        try:
+            hits = self._scan(d, pid, regions, [gsc.MAGIC], 1, progress, 4, 8, "Pass 0 (direct magic scan)")[gsc.MAGIC]
+        except PS4DebugError:
+            return None
+        for buf_addr in hits:
+            self._check_cancel()
+            try:
+                head = d.read_memory(pid, buf_addr, gsc.HEADER_SIZE)
+            except PS4DebugError:
+                continue
+            info = gsc.parse(head)
+            if not info.header:
+                continue
+            pool_addr = buf_addr + gsc.HEADER_SIZE + info.header.name
+            if not self._readable(maps, pool_addr, len(want) + 1):
+                continue
+            try:
+                raw_name = d.read_memory(pid, pool_addr, min(len(want) + 1, 4096))
+            except PS4DebugError:
+                continue
+            z = raw_name.find(b"\0")
+            name = raw_name[:z if z >= 0 else len(raw_name)]
+            if name != want:
+                continue
+            progress(10, f"Found live buffer by magic scan: {target} @ {buf_addr:#x} (embedded name confirmed)")
+            wrapper = self._find_pointer_to_buffer(d, pid, maps, regions, buf_addr, head, target, progress)
+            if wrapper:
+                return wrapper
+        return None
+
+    def _find_pointer_to_buffer(self, d: PS4Debug, pid: int, maps: list[MapEntry], regions: list[MapEntry],
+                                buf_addr: int, head: bytes, target: str, progress: Progress) -> ScriptAsset | None:
+        """Given a buffer address already confirmed to hold `target`'s live
+        T6 GSC data (by _find_via_magic_scan() above), find the wrapper
+        struct that actually references it: search for 8-byte-aligned
+        pointers equal to `buf_addr` itself, then - exactly like
+        validate_at() already does for buffer_offset/len_offset, just
+        seeded with a known buffer address instead of a known name address
+        - try every plausible struct base and length-field offset in the
+        same bounded window, accepting one only if it produces a
+        consistent, in-range length whose header re-validates. The name
+        field is never required here, unlike validate_at()."""
+        ptr_needle = struct.pack("<Q", buf_addr)
+        found: list[ScriptAsset] = []
+
+        def check(p: int, _nd: bytes) -> bool:
+            for bo in range(0, 57, 8):
+                struct_addr = p - bo
+                try:
+                    raw = d.read_memory(pid, struct_addr, 64)
+                except PS4DebugError:
+                    continue
+                if _q(raw, bo) != buf_addr:
+                    continue
+                buf_span = set(range(bo, bo + 8))
+                for lo in (o for o in range(0, 61, 4) if not buf_span & set(range(o, o + 4))):
+                    v = _d(raw, lo)
+                    if gsc.HEADER_SIZE < v <= MAX_SCRIPT and self._readable(maps, buf_addr, v):
+                        info = gsc.parse(head, size=v)
+                        if info.ok and v >= info.header.min_size:
+                            found.append(ScriptAsset(struct_addr, target, buf_addr, buf_addr, v, 0, lo, bo, info,
+                                                     ["located via direct magic scan + buffer-pointer search "
+                                                      "(SPOMEN-derived), not a name-string pointer"]))
+                            return True
+            return False
+
+        self._scan(d, pid, regions, [ptr_needle], 8, progress, 10, 40, "Pass 0b (wrapper for buffer)", check)
+        return found[0] if found else None
+
     @staticmethod
     def _readable(maps: list[MapEntry], addr: int, n: int = 1) -> bool:
         return any(m.start <= addr and addr + n <= m.end and m.prot & PROT_READ for m in maps)
@@ -517,6 +621,10 @@ class GscInjector:
                                  f"'{target}' asset in this process. Clear it to use automatic search.")
         if self.g.use_db_lookup:
             a = self._find_via_db_lookup(d, pid, maps, target, progress)
+            if a:
+                return a
+        if self.g.use_magic_scan:
+            a = self._find_via_magic_scan(d, pid, maps, target, progress)
             if a:
                 return a
         regions = self._regions(maps)

@@ -47,6 +47,12 @@ chunk_kb = 1024           # PROC_READ chunk size
 # failure (signature not found, RPC error, invalid result); never
 # trusted blindly, always re-validated. Set false to always use the scan.
 use_db_lookup = true
+# Try a direct memory scan for the T6 GSC magic itself (reading the
+# script's own embedded name, not a separate name-string pointer) if
+# DB_FindXAssetHeader didn't apply - adapted from SPOMEN's GscSpy.Scan().
+# Pure reads only, no RPC/code execution; always re-validated; falls back
+# to the scan below on any failure. Independent of use_db_lookup above.
+use_magic_scan = true
 
 [deadops]
 # DeadOps (github.com/ItsJokerZz/DeadOps, MIT) is a third-party GoldHEN

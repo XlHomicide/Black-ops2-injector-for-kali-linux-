@@ -67,6 +67,17 @@ class GscCfg:
     # found, RPC error, invalid result) falls back to the scan below
     # automatically. Disable if this ever misbehaves on your build.
     use_db_lookup: bool = True
+    # Try a direct memory scan for the T6 GSC magic itself (reading the
+    # script's own embedded name, not a separate name-string pointer) if
+    # DB_FindXAssetHeader didn't apply - adapted from SPOMEN's GscSpy.Scan().
+    # Likely explanation for "found the name but no pointer to it
+    # validated": T6/arc-family engines resolve assets by hash (see
+    # xensik/gsc-tool), so no literal pointer to the name string may exist
+    # at all, even though the name is genuinely present as embedded data in
+    # the loaded script. Pure memory reads only - no RPC/code execution,
+    # independent of use_db_lookup. Always re-validated before use; falls
+    # back to the scan below on any failure.
+    use_magic_scan: bool = True
 
 
 @dataclass

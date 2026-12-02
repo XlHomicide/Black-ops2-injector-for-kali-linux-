@@ -230,6 +230,55 @@ def test_locate_auto_detects_nonzero_name_offset(cfg, tmp_path, sim):
     assert a.header.ok
 
 
+def test_locate_finds_asset_with_no_name_string_pointer_anywhere(cfg, tmp_path, sim):
+    """Regression test for the exact reported, still-unresolved failure:
+    "Found the name ... but no pointer to it validated as a script
+    asset", unaffected by raising max_region_mb. This models the likely
+    real cause - T6/arc-family engines (per xensik/gsc-tool's own engine
+    documentation) resolve assets by HASH, not by a literal pointer to a
+    name string sitting in some wrapper struct, so the name Pass 1 finds
+    may genuinely be only the DATA embedded in the loaded script's own
+    buffer (this project's own gsc.py header format already documents
+    this field), with no separate pointer to it anywhere to find,
+    however exhaustively name_offset/buffer_offset/len_offset are
+    brute-forced.
+
+    Set up: the sim's own built-in NAME_ADDR/ASSET_ADDR wrapper is
+    neutralized (so the OLD pointer-to-name-string search truly finds
+    nothing, not just "finds it late"). A fresh T6 buffer embeds the
+    target name as its own string-pool entry 0 (exactly how build_t6()
+    already encodes every script it builds - name field 0, matching this
+    project's real GscHeader.name parsing) with NO literal pointer to
+    that name anywhere. A separate wrapper struct holds a pointer to the
+    BUFFER itself (not the name) plus a length field - the one kind of
+    pointer the engine must actually have, to run the script at all.
+    locate() must still resolve it, via the new direct magic-scan
+    fallback, not the name-pointer scan (which has nothing to find)."""
+    assert sim.mem.write(ASSET_ADDR, struct.pack("<Q", 0xDEADBEEFDEADBEEF))
+    assert sim.mem.write(NAME_ADDR, b"\xCC" * 8)  # the decoys must not resolve to it either
+
+    target = cfg.gsc.target_script
+    buf_addr = 0x300000000 + 0x150000  # fresh zone offset, clear of ORIG_BUF
+    script = bytearray(build_t6(body_len=0x900, seed=55))
+    name_bytes = target.encode() + b"\0"
+    assert script[0x40] not in (0,)  # build_t6's body is non-zero filler, not already NUL-prefixed
+    script[0x40:0x40 + len(name_bytes)] = name_bytes  # string-pool entry 0, per GscHeader.name == 0
+    assert sim.mem.write(buf_addr, bytes(script))
+
+    wrapper_addr = 0x200000000 + 0x350000
+    blob = bytearray(b"\xCC" * 64)
+    struct.pack_into("<Q", blob, 32, buf_addr)   # the one pointer that must exist: to the buffer
+    struct.pack_into("<I", blob, 16, len(script))  # length, well clear of the buffer-pointer span
+    assert sim.mem.write(wrapper_addr, bytes(blob))
+
+    g = gi(cfg, tmp_path)
+    with g._dbg() as d:
+        a = g.locate(d, sim.game_pid, target, noop)
+    assert a.buffer == buf_addr
+    assert a.length == len(script)
+    assert any("magic scan" in n for n in a.notes), a.notes
+
+
 def test_locate_not_in_memory(cfg, tmp_path, sim):
     cfg.gsc.target_script = "maps/mp/does_not_exist.gsc"
     with pytest.raises(GscInjectError, match="not found in game memory"):
