@@ -274,9 +274,10 @@ class GscInjector:
             else:
                 extra += (" The asset name was NOT found in that excluded memory either (checked just now), "
                           "so enabling [gsc] scan_exec or raising [gsc] max_region_mb would not help.")
-        return (f"'{target}' not found in game memory: {extent}.{extra} Also confirm a multiplayer map/lobby "
-                "is actually loaded on the console right now - script assets only exist in memory while "
-                "their fastfile is loaded.")
+        return (f"'{target}' not found in game memory for profile '{self.profile.name}': {extent}.{extra} "
+                "Possible cause (not confirmed by this app): a multiplayer map/lobby is not currently "
+                "loaded on the console - script assets only exist in memory while their fastfile is "
+                "loaded, and this tool has no way to check that directly.")
 
     # ------------------------------------------------------------- locate --
     def validate_at(self, d: PS4Debug, pid: int, maps: list[MapEntry], struct_addr: int,
@@ -334,7 +335,25 @@ class GscInjector:
         lo, v, info = lens[0]
         return ScriptAsset(struct_addr, target, name_ptr, buf, v, no, lo, bo, info, notes)
 
+    def _check_scan_settings(self) -> None:
+        """Validate [gsc] scan-tuning values before a scan starts, so a
+        bad one (zero/negative, or non-finite from a hand-edited
+        config.toml) fails with a clear, specific reason instead of
+        silently excluding everything (max_region_mb<=0 would make every
+        region "oversized") or looping strangely (max_scan_mb<=0)."""
+        bad: list[str] = []
+        if not (self.g.max_region_mb > 0):
+            bad.append(f"[gsc] max_region_mb must be greater than 0 (currently {self.g.max_region_mb!r})")
+        if not (self.g.max_scan_mb > 0):
+            bad.append(f"[gsc] max_scan_mb must be greater than 0 (currently {self.g.max_scan_mb!r})")
+        if not (self.g.chunk_kb > 0):
+            bad.append(f"[gsc] chunk_kb must be greater than 0 (currently {self.g.chunk_kb!r})")
+        if bad:
+            raise GscInjectError("Invalid GSC scan setting(s): " + "; ".join(bad) + ". Fix these in the "
+                                 "GSC tab or config.toml before scanning.")
+
     def locate(self, d: PS4Debug, pid: int, target: str, progress: Progress) -> ScriptAsset:
+        self._check_scan_settings()
         maps = d.process_maps(pid)
         if self.g.asset_address:
             a = self.validate_at(d, pid, maps, int(self.g.asset_address), target)
@@ -345,6 +364,9 @@ class GscInjector:
                                  f"'{target}' asset in this process. Clear it to use automatic search.")
         regions = self._regions(maps)
         region_bytes = sum(r.size for r in regions)
+        progress(2, f"Profile '{self.profile.name}'; effective scan settings: max_scan_mb={self.g.max_scan_mb:,.0f}, "
+                    f"max_region_mb={self.g.max_region_mb:,.0f}, scan_exec={self.g.scan_exec}, "
+                    f"chunk_kb={self.g.chunk_kb:,.0f}")
         progress(3, f"Searching {len(regions)} readable regions ({region_bytes / 1e6:,.0f} MB) for '{target}'")
         needle = target.encode() + b"\0"
         names = self._scan(d, pid, regions, [needle], 1, progress, 3, 45, "Pass 1/2 (asset name)")[needle]

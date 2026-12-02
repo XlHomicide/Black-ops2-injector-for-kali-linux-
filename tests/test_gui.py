@@ -252,6 +252,44 @@ def test_gsc_inject_enabled_without_ticking_anything(qapp, cfg, sim, tmp_path):
         win.close()
 
 
+def test_gsc_inject_failure_leaves_clean_ui_state_not_fake_success(qapp, cfg, sim, tmp_path, monkeypatch):
+    """A scan that fails to locate the asset must surface as a real error
+    (never silently treated as success), and the UI must return to a
+    normal, usable state afterward: not busy, Inject GSC re-enabled,
+    and Verify execution NOT enabled (nothing was actually injected)."""
+    import PySide6.QtWidgets as qw
+    shown_critical = []
+    monkeypatch.setattr(qw.QMessageBox, "question", staticmethod(lambda *a, **k: qw.QMessageBox.Yes))
+    monkeypatch.setattr(qw.QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: shown_critical.append(a[2]) or qw.QMessageBox.Ok))
+    win = MainWindow(cfg)
+    try:
+        win.ip.setText("127.0.0.1")
+        win.on_connect()
+        pump(qapp, win, lambda: not win.busy)
+
+        win.gsc_target.setText("maps/mp/does_not_exist.gsc")  # guaranteed scan failure
+        f = tmp_path / "_clientids.gsc"
+        f.write_bytes(build_t6(seed=13))
+        win.gsc_collection.add(f)
+        win._refresh_gsc_table()
+        win._select_gsc_row(f)
+        assert win.gsc_data and win.btn_gsc_inject.isEnabled()
+
+        win.on_gsc_inject()
+        pump(qapp, win, lambda: not win.busy)
+
+        assert shown_critical, "a failed scan must be reported as an error, not silently succeed"
+        assert "not found in game memory" in shown_critical[0]
+        assert not win.busy, "the app must not stay stuck 'busy' after a failed inject"
+        win._update_buttons()
+        assert win.btn_gsc_inject.isEnabled(), "Inject GSC must return to its normal enabled state, not stay stuck"
+        assert not win.btn_gsc_verify_exec.isEnabled(), "a failed scan must never make Verify execution available"
+        assert not win._gsc_is_current_payload_injected(), "a failed inject must not be recorded as injected"
+    finally:
+        win.close()
+
+
 def test_gsc_compile_always_adds_beacon(qapp, cfg, tmp_path, monkeypatch):
     """Compiling a source script must always splice and arm an execution
     beacon - there is no longer an opt-in checkbox for it."""

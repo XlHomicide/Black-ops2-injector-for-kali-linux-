@@ -139,6 +139,71 @@ def test_locate_not_found_anywhere_says_so_after_probing_excluded(cfg, tmp_path,
     assert "was NOT found in that excluded memory either" in msg, msg
 
 
+@pytest.mark.parametrize("field,value", [
+    ("max_region_mb", 0), ("max_region_mb", -5), ("max_scan_mb", 0), ("max_scan_mb", -1), ("chunk_kb", 0),
+])
+def test_invalid_scan_settings_rejected_before_scanning(cfg, tmp_path, sim, field, value):
+    """A zero/negative [gsc] scan-tuning value must fail fast with a
+    specific reason - not silently exclude every region (max_region_mb<=0
+    would make _regions()/_excluded_regions() treat all memory as
+    "oversized") or behave strangely (max_scan_mb<=0)."""
+    setattr(cfg.gsc, field, value)
+    with pytest.raises(GscInjectError, match="Invalid GSC scan setting"):
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", noop)
+
+
+def test_effective_scan_settings_reported_in_progress(cfg, tmp_path, sim):
+    """The scan must state which settings (and which profile) it actually
+    used, not leave that to be inferred."""
+    msgs = []
+    gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", lambda pct, m: msgs.append(m))
+    joined = "\n".join(msgs)
+    assert "Profile 'Call of Duty: Black Ops II'" in joined, joined
+    assert f"max_scan_mb={cfg.gsc.max_scan_mb:,.0f}" in joined, joined
+    assert f"max_region_mb={cfg.gsc.max_region_mb:,.0f}" in joined, joined
+    assert f"scan_exec={cfg.gsc.scan_exec}" in joined, joined
+
+
+def test_scan_exec_on_finds_asset_in_executable_region(cfg, tmp_path, sim):
+    """With [gsc] scan_exec on, the PRIMARY scan (not just the diagnostic
+    probe) must include also-executable regions directly."""
+    target = "maps/mp/does_not_exist.gsc"
+    cfg.gsc.target_script = target
+    cfg.gsc.chunk_kb = 32  # see test_locate_not_found_but_present_in_excluded_region for why
+    cfg.gsc.scan_exec = True
+    needle = target.encode() + b"\0"
+    assert sim.mem.write(0x400000 + 0x100, needle)
+    msgs = []
+    with pytest.raises(GscInjectError):
+        gi(cfg, tmp_path).inject(build_t6(seed=9), "x.gsc", lambda pct, m: msgs.append(m))
+    # It's still "not found" overall (no valid ScriptParseTree struct backs
+    # this raw needle write), but the NAME must now be found by the
+    # primary pass, not the excluded-region probe - proving scan_exec=True
+    # actually widens what _regions() includes.
+    assert any("Name found at" in m for m in msgs), msgs
+    assert "Pass 1b" not in "\n".join(msgs), "scan_exec=True must not need the excluded-region probe at all"
+
+
+def test_max_region_mb_filtering_excludes_oversized_regions(cfg, tmp_path, sim):
+    """A region bigger than [gsc] max_region_mb must be excluded from the
+    primary scan, and included once the setting is raised past its size.
+    scan_exec is turned on here so eboot.bin's exclusion is isolated to
+    the size cap alone, not conflated with the executable-region filter."""
+    cfg.gsc.scan_exec = True
+    inj = Injector(cfg, cfg.games["bo2"])
+    g = GscInjector(cfg, cfg.games["bo2"], inj._dbg, History(tmp_path / "h.jsonl"))
+    with g._dbg() as d:
+        maps = d.process_maps(g._game(d).pid)
+
+    cfg.gsc.max_region_mb = 16  # smaller than eboot.bin's reported 32 MB span
+    assert not any(r.size > 16 * 1024 * 1024 for r in g._regions(maps)) and \
+        any(m.size > 16 * 1024 * 1024 for m in maps), "eboot.bin's 32 MB span must exist but be excluded"
+
+    cfg.gsc.max_region_mb = 64  # now bigger than that same 32 MB span
+    assert any(r.size > 16 * 1024 * 1024 for r in g._regions(maps)), \
+        "raising max_region_mb past a region's size must include it"
+
+
 def test_bad_configured_address_rejected(cfg, tmp_path, sim):
     cfg.gsc.asset_address = ASSET_ADDR + 8
     with pytest.raises(GscInjectError, match="does not hold a valid"):

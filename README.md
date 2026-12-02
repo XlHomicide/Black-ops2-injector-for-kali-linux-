@@ -217,8 +217,13 @@ shell, so spaces or unusual characters in either path cannot break or inject int
 2. Add a **source** `.gsc` (compiled with `gsc-tool -m comp -g t6 -s pc <file>`, configurable, and
    saved next to it as `.gscbin`) or an already-**compiled** T6 script (magic
    `80 47 53 43 0D 0A 00 06`; the header is parsed and checked).
-3. **Replace asset** defaults to `maps/mp/gametypes/_clientids.gsc`, the conventional BO2 MP target.
-   Your script replaces it, so it must define the functions the game calls on it: `init()`.
+3. **Replace asset** defaults to `maps/mp/gametypes/_clientids.gsc`, the conventional BO2 MP target
+   carried over from the PC/PS3/Xbox 360 modding scene. This exact path is **not independently
+   confirmed for the PS4 port** - the only evidence this app can produce either way is whether a
+   scan actually finds that name string in the running game's memory (see the troubleshooting
+   table below for what a failed scan does and doesn't tell you). Your script replaces whatever
+   asset you point this at, so it must define the functions the game calls on it: `init()` for
+   `_clientids.gsc`.
 4. Click **Inject GSC**. Then start a private match or custom game. The script runs when the match
    loads it.
 5. **Restore original** puts the game's original pointer back (verified by reading it back).
@@ -325,7 +330,7 @@ verified workflow in `injector.py`.
 | Verify says "NOT mapped" | Restart the game after installing. Make sure plugin loading is enabled in GoldHEN. Check the Title ID section in `plugins.ini`. The plugin may also have failed to load (wrong version or SDK). |
 | Game crashes on boot after install | The menu doesn't match your game version. Click **Unload / disable** (or delete the line from `/data/GoldHEN/plugins.ini` over FTP) and restart. A backup of `plugins.ini` is kept as `plugins.ini.bak-<timestamp>`. |
 | GUI won't start: `libEGL`/`xcb` errors | Run `./install.sh` again (it installs the Qt libs), or `sudo apt install libegl1 libxcb-cursor0`. |
-| GSC "not found in game memory" | Not a multiplayer map/lobby loaded yet (the asset only exists while its fastfile is mapped in), or `max_scan_mb` was exhausted before the needle was found - raise it. |
+| GSC "not found in game memory" | Read the message itself first: it now states whether `max_scan_mb` was actually the limit (only then does raising it help), how much memory was excluded by `scan_exec`/`max_region_mb` and - since it tests this, not guesses - whether the asset name was actually found in that excluded memory (enable `scan_exec`/raise `max_region_mb` in the GSC tab only if so). If none of that explains it, the remaining, unconfirmed possibility is that a multiplayer map/lobby isn't currently loaded (the asset only exists in memory while its fastfile is mapped in) - this app has no way to check that directly. |
 | GSC "byte-order mismatch" | Your script was compiled `-s ps3` (or another big-endian target). Recompile `-s pc`. |
 | DeadOps "does not exist on the console" | `/data/DeadOps` wasn't found over FTP: DeadOps isn't installed, or hasn't been loaded yet this boot. |
 | DeadOps transfer "not verified" after a timeout | The upload itself still succeeded (verified by hash); DeadOps only logs a load when the game next requests that script path - load a map that uses it, or raise `[deadops] poll_seconds`. |
