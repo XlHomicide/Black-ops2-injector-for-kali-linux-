@@ -3,6 +3,16 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## Fix: install.sh's gsc-tool reminder didn't match README
+
+`install.sh` does not build gsc-tool (deliberately - see README, "do not download or execute an
+unverified binary automatically"), but its final printed reminder still quoted the old, broken
+one-liner (`premake5 gmake && make`) from before the previous session's fix, not the corrected
+`make -C build config=release_amd64 ...` command that was actually verified to work. Updated the
+reminder to match the README exactly, including the correct binary output path
+(`build/bin/amd64/release/gsc-tool`). Ran `install.sh` end to end to confirm it still completes
+and prints the corrected text; `install.sh` only, no application code changed; 96 tests pass.
+
 ## Fix: README's gsc-tool build commands (verified by actually building it)
 
 Actually ran the README's gsc-tool build steps end to end (premake5 download/install, clone,
