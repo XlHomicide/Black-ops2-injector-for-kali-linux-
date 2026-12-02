@@ -3,6 +3,47 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## Fix: BinLoader "Connection refused" despite being enabled on the console
+
+**Root cause (found by tracing UI → `Injector.load_ps4debug` → `net.goldhen.send_payload` →
+socket):** `Injector.probe()` included BinLoader's port (9090) in the same set of ports it
+health-checks with a plain connect-and-close (`net.goldhen.port_open`), identically to the
+ordinary, persistent FTP/ps4debug/klog servers. `probe()` runs on every **Connect/Refresh** click
+*and* automatically on every auto-refresh timer tick (default every 10s). But BinLoader's own
+protocol, as this codebase's `net/goldhen.py` already documented, is one-shot with no
+acknowledgement ("the client sends the whole payload and closes"), and GoldHEN marks it
+"experimental" upstream. A bare connect-and-disconnect probe is indistinguishable, from the
+console's side, from a real client that connected and sent nothing - so the app's own routine
+background polling could consume or disrupt the single exchange GoldHEN expects, causing a
+genuine **Send ps4debug via GoldHEN BinLoader** click (or the very next automatic poll) to find
+nothing listening, i.e. exactly the reported "Connection refused", even with BinLoader enabled.
+
+**Fix** (`bo2inject/injector.py`, `probe()`): removed `binloader` from the set of ports checked by
+routine/automatic polling. The port is now only ever connected to inside `send_payload()` itself,
+at the single moment the user actually sends a payload - matching the protocol's one-shot nature.
+Status reporting (`ConsoleStatus.goldhen_detail`, the GUI's port summary) no longer claims
+BinLoader is "up" or "closed" from a probe it no longer performs. `net/goldhen.send_payload()`
+itself was not changed - it was already correct.
+
+**Confirmed by test, not by assumption:** a new regression test
+(`test_probe_never_connects_to_binloader_port`) points the configured BinLoader port at a port
+nothing is listening on and asserts `probe()` still succeeds (via FTP alone) with no error and no
+`"binloader"` key in its result - proving probe() no longer touches that port at all. 74 tests
+pass (73 + 1 new). The existing simulated BinLoader (`tests/sim_console.py`) loops `accept()`
+forever, unlike real GoldHEN's documented one-shot behavior, which is exactly why this bug could
+only surface against real hardware and not the test suite - the fix removes the unsafe probing
+itself rather than depending on the simulator to reproduce the exact console-side quirk.
+
+**What is still not confirmed from code alone, and the next non-destructive check:** whether your
+specific GoldHEN 2.4b18.14 BinLoader needs to be re-armed (off/on in the GoldHEN menu) after a
+single use/attempted use, or recovers on its own after a few seconds. With this fix, the app no
+longer touches port 9090 until you click Send, so the next time you try: if it succeeds on the
+first click, the probing was the entire cause. If it still refuses immediately, toggle *BinLoader
+Server* off then on in the GoldHEN menu on the console (no re-jailbreak, no firmware/firewall
+change) and click Send again within a few seconds - this is a read/observe step on the console's
+own menu, not a network or code change, and will tell us whether BinLoader needs re-arming per
+attempt on your build.
+
 ## GSC tab: removed manual confirmation checkboxes
 
 - Removed the **"I will only use this offline / in private local matches"** checkbox from the GSC

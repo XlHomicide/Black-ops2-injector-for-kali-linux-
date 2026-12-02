@@ -113,6 +113,17 @@ Command-line helpers (no GUI needed):
    only after the payload actually answers. ps4debug is required for: confirming the game process and
    PID, *Verify loaded*, ELF injection, PS4 notifications, and reboot.
 
+   **BinLoader (port 9090) is not shown as a status card/port check, and this is deliberate, not a
+   gap.** GoldHEN marks BinLoader "experimental" and its protocol is one-shot with no
+   acknowledgement: a client connects, sends the payload, and disconnects. Routinely testing that
+   port with a plain connect-and-close (the same way FTP/ps4debug/klog are checked on every
+   **Connect/Refresh** and on every auto-refresh tick) is indistinguishable, from the console's
+   side, from a real client that connected and sent nothing - so it can consume or disrupt the one
+   exchange GoldHEN is waiting for, and a genuine send immediately afterward (or the very next
+   automatic refresh) can then fail with "Connection refused" even though BinLoader is enabled.
+   The app only ever opens a connection to this port when you click **Send ps4debug via GoldHEN
+   BinLoader**, never as a background health check.
+
 ## 5. Loading a payload
 
 1. Start Black Ops II on the PS4 (or at least have it installed), then click **Connect / Refresh**.
@@ -255,7 +266,7 @@ verified workflow in `injector.py`.
 |---|---|
 | PS4 "Unreachable" | The jailbreak doesn't survive a reboot on 14.02, so re-run it. Check the IP, the same subnet/VLAN, and that AP/client isolation is off. |
 | GoldHEN "Not detected" but FTP open | Another FTP payload is running, or GoldHEN failed to load. Re-run GoldHEN. |
-| BinLoader port closed | Enable *BinLoader Server* in the GoldHEN menu. |
+| "BinLoader at ip:9090 not reachable (Connection refused)" | Enable *BinLoader Server* in the GoldHEN menu if you haven't. If it's already enabled: this is a one-shot, unacknowledged service (see §4) - it isn't probed in the background, so "refused" means the console genuinely wasn't listening at the exact moment you clicked **Send**. Wait a few seconds and click it again; if it still refuses every time, re-toggle *BinLoader Server* off/on in the GoldHEN menu on the console (its listener may need re-arming), then retry. |
 | ps4debug "never answered" | The ps4debug build doesn't match your firmware. Use a 14.02 build of ps4debug-NG. Some builds need a few seconds: raise `wait_seconds`. |
 | Game "Mounted – probably running" | Without ps4debug the app can't confirm the process. Load ps4debug. |
 | Version shows 01.00 | The update isn't installed, or the version was read from base-game metadata (check *Version source*). Install update 1.11. |

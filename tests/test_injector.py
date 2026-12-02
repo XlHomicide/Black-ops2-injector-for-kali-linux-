@@ -153,6 +153,34 @@ def test_probe_unreachable(cfg, tmp_path, sim):
     assert not st.reachable and st.errors
 
 
+def test_probe_never_connects_to_binloader_port(cfg, tmp_path, sim):
+    """Regression test: probe() (run on every Connect/Refresh click and on
+    every auto-refresh timer tick) must not open a TCP connection to the
+    BinLoader port. BinLoader's protocol is one-shot and unacknowledged
+    (see net/goldhen.send_payload's docstring); treating it like an
+    ordinary, repeatedly-pollable service can consume or disrupt the one
+    exchange the console is waiting for, so that a real
+    load_ps4debug()/send_payload() moments later - or the very next poll -
+    gets "Connection refused" even though BinLoader is enabled.
+
+    Points the configured binloader_port at a genuinely free port that
+    nothing is listening on (modelling BinLoader being momentarily
+    unavailable between its one-shot exchanges), and asserts probe() still
+    succeeds via FTP alone, with no attempt, error, or key related to the
+    binloader port at all.
+    """
+    import socket as socket_mod
+    with socket_mod.socket() as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = probe_sock.getsockname()[1]
+    cfg.console.binloader_port = free_port
+    st = inj(cfg, tmp_path).probe()
+    assert st.reachable and st.goldhen
+    assert "binloader" not in st.open_ports
+    assert not any("binloader" in e.lower() or "9090" in e for e in st.errors)
+    assert "not probed" in st.goldhen_detail
+
+
 def test_probe_no_goldhen(tmp_path, monkeypatch):
     s = SimConsole(goldhen=False)
     try:

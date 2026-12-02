@@ -102,15 +102,34 @@ class Injector:
 
     # -- status ------------------------------------------------------------
     def probe(self, progress: Progress = _noop) -> ConsoleStatus:
+        """Check reachability and GoldHEN/game status.
+
+        BinLoader (port 9090) is deliberately NOT part of this probe, and
+        never has been safe to include in it. Per this module's own
+        documentation (net/goldhen.py) and GoldHEN's upstream README,
+        BinLoader is marked experimental and its protocol is one-shot with
+        no acknowledgement: "the client sends the whole payload and
+        closes." A bare connect-and-disconnect health check (which is all
+        port_open() does) is indistinguishable, from the console's side,
+        from a real client that connected and sent zero bytes - so probing
+        it the same way as the ordinary, persistent FTP/ps4debug/klog
+        servers can consume or disrupt the single exchange GoldHEN expects,
+        causing a genuine send_payload() moments later (or the next
+        automatic refresh, since this probe also runs on a timer) to find
+        nothing listening and fail with "Connection refused", even though
+        BinLoader is enabled on the console. See send_payload() in
+        net/goldhen.py for the one legitimate, user-initiated use of this
+        port; it is never touched here.
+        """
         c = self.cfg.console
         st = ConsoleStatus(host=self.host, checked_at=datetime.now().strftime("%H:%M:%S"))
         progress(5, "Probing ports")
-        ports = {"ftp": c.ftp_port, "binloader": c.binloader_port,
-                 "ps4debug": c.ps4debug_port, "klog": c.klog_port}
+        ports = {"ftp": c.ftp_port, "ps4debug": c.ps4debug_port, "klog": c.klog_port}
         st.open_ports = {k: goldhen.port_open(st.host, p, timeout=min(c.timeout, 2.0)) for k, p in ports.items()}
         st.reachable = any(st.open_ports.values())
         if not st.reachable:
-            st.errors.append(f"No service answered on {st.host} (ports {', '.join(map(str, ports.values()))}). "
+            st.errors.append(f"No service answered on {st.host} (ports {', '.join(map(str, ports.values()))}; "
+                             f"BinLoader :{c.binloader_port} is not probed, see below). "
                              "Is the PS4 on, jailbroken this boot, and on the same network?")
             return st
 
@@ -126,14 +145,13 @@ class Injector:
                                      if has_root else
                                      f"FTP :{c.ftp_port} answers but {self.cfg.goldhen.root} is missing "
                                      "(another FTP server, or GoldHEN not loaded)")
-                if st.open_ports["binloader"]:
-                    st.goldhen_detail += f", BinLoader :{c.binloader_port} up"
+                st.goldhen_detail += (f"; BinLoader :{c.binloader_port} not probed (one-shot protocol - "
+                                      "checked only when actually sending a payload)")
             except GoldHENError as e:
                 st.errors.append(str(e))
                 st.goldhen_detail = f"FTP error: {e}"
         else:
-            st.goldhen_detail = (f"BinLoader :{c.binloader_port} up but FTP :{c.ftp_port} closed - enable FTP in GoldHEN"
-                                 if st.open_ports["binloader"] else "GoldHEN services not answering")
+            st.goldhen_detail = "GoldHEN services not answering"
 
         progress(55, "Locating Black Ops II")
         if ftp is not None:
