@@ -3,6 +3,26 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## Fix: README's gsc-tool build commands (verified by actually building it)
+
+Actually ran the README's gsc-tool build steps end to end (premake5 download/install, clone,
+submodules, `premake5 gmake`, `make`) rather than assuming they still worked, and found two real
+inaccuracies:
+- `make config=release -j"$(nproc)"` from the repo root fails with "Nothing to be done for 'all'":
+  `premake5 gmake` writes the generated Makefiles under `build/`, not the repo root, and the
+  config name needs gsc-tool's architecture suffix (`release_amd64` on x86-64, `release_arm64` on
+  ARM) - a bare `release` matches nothing. Fixed to `make -C build config=release_amd64 ...`.
+- The built binary is at `build/bin/amd64/release/gsc-tool`, not `build/bin/x64/Release/gsc-tool`
+  as previously documented.
+
+Confirmed the corrected commands produce a working `gsc-tool` (reports `GSC Tool 1.6.2.364-dev`),
+and used that **real** binary (not a test stand-in) to compile a sample GSC source script through
+the project's own `compile_source()`/`check_compiler()` - the output was found correctly despite
+landing in an unpredictable `compiled/t6/` subdirectory, and parsed as a valid little-endian T6
+GSC by `formats/gsc.py`. Also confirmed `-g t6 -s ps4` still reports `[ERROR] not implemented` in
+this gsc-tool version, matching this project's existing documented limitation (no PS4 T6 target)
+rather than contradicting it. README.md updated; no application code changed.
+
 ## Fix: BO2 reported "Not running" while genuinely running; GSC compiler validation; GSC confirmation dialog
 
 ### Root cause 1 (primary): detect_process() required an exact Title ID match with no fallback

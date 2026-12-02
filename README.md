@@ -176,13 +176,19 @@ git clone https://github.com/xensik/gsc-tool.git
 cd gsc-tool
 git submodule update --init --recursive
 premake5 gmake
-make config=release -j"$(nproc)"
+make -C build config=release_amd64 -j"$(nproc)"
 ```
+
+(`premake5 gmake` writes the generated Makefiles under `build/`, not the repo root, so `make`
+must be pointed there with `-C build`; the config name needs gsc-tool's architecture suffix -
+`release_amd64` for an ordinary x86-64 Kali install, `release_arm64` on ARM - a bare `config=release`
+with no suffix gives "Nothing to be done for 'all'". Both of these were verified by actually
+building gsc-tool with these exact commands, not assumed.)
 
 Check [premake.github.io/download](https://premake.github.io/download) for the current release
 version/filename if the URL above has moved - do not substitute an unrelated build tool for
 premake5, and do not run a downloaded script/installer from a source other than premake's own
-GitHub releases. The resulting gsc-tool binary is at `build/bin/x64/Release/gsc-tool` (the exact
+GitHub releases. The resulting gsc-tool binary is at `build/bin/amd64/release/gsc-tool` (the exact
 subpath can vary by premake5/toolchain version - check `build/bin/` if that path isn't there).
 
 #### Setting the compiler path in the app
