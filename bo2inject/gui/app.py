@@ -622,8 +622,36 @@ class MainWindow(QMainWindow):
             self.btn_gsc_inject.setEnabled(idle and dbg and game_up and gsc_ready)
             self.btn_gsc_restore.setEnabled(idle and dbg and game_up)
             self.btn_gsc_dump.setEnabled(idle and dbg and game_up)
-        self.btn_gsc_verify_exec.setEnabled(idle and dbg and game_up and self.gsc_beacon is not None)
+        # The armed beacon must actually belong to the currently selected/
+        # compiled script, not just exist from some earlier compile of a
+        # different file - otherwise "Verify execution" would search for a
+        # nonce that has nothing to do with what's loaded right now.
+        beacon_matches = self.gsc_beacon is not None and self.gsc_beacon_name == self.gsc_name
+        verify_ok = idle and dbg and game_up and beacon_matches
+        self.btn_gsc_verify_exec.setEnabled(verify_ok)
+        self.btn_gsc_verify_exec.setToolTip(
+            "Search the running game's memory for this script's execution beacon."
+            if verify_ok else self._verify_exec_disabled_reason(idle, dbg, game_up, beacon_matches))
         self.btn_cancel.setEnabled(not idle)
+
+    def _verify_exec_disabled_reason(self, idle: bool, dbg: bool, game_up: bool, beacon_matches: bool) -> str:
+        """Exactly why 'Verify execution' is unavailable right now - shown
+        as the button's tooltip so this is visible without having to guess
+        from the button simply being greyed out."""
+        if not idle:
+            return "Unavailable while another operation is running."
+        if not dbg:
+            return "Unavailable: ps4debug is not connected (needed to read the game's memory)."
+        if not game_up:
+            return "Unavailable: Black Ops II is not confirmed running on the console."
+        if not beacon_matches:
+            if self.gsc_beacon is None:
+                return ("Unavailable: no execution beacon has been armed yet. Compile a SOURCE .gsc "
+                       "script (a beacon is always added automatically) and inject it first.")
+            return (f"Unavailable: the armed beacon belongs to '{self.gsc_beacon_name}', not the "
+                   f"currently selected '{self.gsc_name or '(nothing selected)'}'. Recompile and "
+                   "inject the script you want to verify.")
+        return ""
 
     # ------------------------------------------------------------ actions --
     def on_connect(self) -> None:
@@ -880,6 +908,7 @@ class MainWindow(QMainWindow):
         self._refresh_gsc_table()
         self.gsc_path.setText("")
         self.gsc_data = b""
+        self.gsc_name = ""  # otherwise a beacon armed for this file would look like it still matches
         self.gsc_report = None
         self.gsc_verdict.setText("No script selected")
         self.gsc_view.clear()
@@ -988,6 +1017,7 @@ class MainWindow(QMainWindow):
             return
         p = Path(text).expanduser()
         self.gsc_data = b""
+        self.gsc_name = ""  # only set again below if this file turns out usable
         gf = self.gsc_collection.add(p)  # also refreshes hash/size/format
         if gf.kind == GscKind.INVALID:
             self._set_gsc_verdict(f"Cannot use file: {gf.error}", "bad")
@@ -1042,8 +1072,18 @@ class MainWindow(QMainWindow):
                 r, beacon = res
                 if r.log:
                     log.info(r.log)
-                gf = self.gsc_collection.get(p)
+                # Register the freshly COMPILED bytes as the entry for `p`,
+                # not the stale on-disk read of `p` (still the uncompiled
+                # source - compiling never overwrites it). Using the old
+                # stale entry here was the actual bug: it reported
+                # kind == SOURCE for an already-compiled result, which made
+                # _show_gsc() treat genuinely-valid output as invalid,
+                # wipe gsc_data, and leave gsc_name unset - cascading into
+                # Inject/Verify execution never enabling correctly and the
+                # beacon being filed under the wrong (empty/stale) name.
+                gf = self.gsc_collection.update(p, r.data)
                 self._show_gsc(r.data, p.stem + ".gsc", f"compiled from source -> {r.output_name}", gf=gf)
+                self._refresh_gsc_table()  # Format column should now say "T6 GSC", not "needs compiling"
                 if beacon:
                     self.gsc_beacon, self.gsc_beacon_name = beacon, self.gsc_name
                     log.info("Execution beacon armed: %s (use 'Verify execution' after injecting)", beacon.nonce)
@@ -1122,15 +1162,19 @@ class MainWindow(QMainWindow):
             self._run("Dumping script", self._gsc_injector().dump_original, self._on_injected, Path(p))
 
     def on_gsc_verify_beacon(self) -> None:
-        if self.gsc_beacon is None:
-            QMessageBox.information(self, "Verify execution",
-                                    "No execution beacon has been compiled yet. Tick 'Add execution beacon' "
-                                    "before compiling a source script, then inject it.")
+        # Mirrors _update_buttons()'s own enable condition rather than
+        # trusting that the button being clickable already guarantees it -
+        # so this is never silently wrong even if called some other way.
+        beacon_matches = self.gsc_beacon is not None and self.gsc_beacon_name == self.gsc_name
+        if not beacon_matches:
+            reason = self._verify_exec_disabled_reason(not self.busy, bool(self.status and self.status.ps4debug),
+                                                        bool(self.status and self.status.game.running), beacon_matches)
+            QMessageBox.information(self, "Verify execution", reason or "Verification is not available right now.")
             return
         nonce = self.gsc_beacon.nonce
         self._run("Verifying execution", self._gsc_injector().verify_beacon,
                   lambda res, err: (QMessageBox.information if res and res[0] else QMessageBox.warning)(
-                      self, "Execution verification", res[1] if res else (err or "")), nonce)
+                      self, "Execution verification", res[1] if res else (err or "No result was returned.")), nonce)
 
     def on_reboot(self) -> None:
         if QMessageBox.warning(self, "Reboot PS4",

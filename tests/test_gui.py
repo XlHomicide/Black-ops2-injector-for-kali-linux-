@@ -272,6 +272,120 @@ def test_gsc_compile_always_adds_beacon(qapp, cfg, tmp_path, monkeypatch):
         win.close()
 
 
+def test_gsc_compile_via_real_selection_flow_enables_inject_and_verify(qapp, cfg, sim, tmp_path):
+    """Regression test for the reported 'Verify execution won't let me use
+    it' bug (and Inject GSC being stuck disabled alongside it).
+
+    The previous test above compiles by calling on_gsc_compile() directly,
+    which never goes through gsc_collection - so it couldn't catch this.
+    The actual bug only showed up via the real UI flow: select a file
+    (which calls on_gsc_load() -> gsc_collection.add(), filing it under
+    Kind.SOURCE), THEN compile. The compile's done() callback used to look
+    that same stale Kind.SOURCE entry back up from the collection and pass
+    it to _show_gsc(), whose "ok" check required kind != SOURCE - so even
+    a successful compile was treated as invalid: gsc_data got wiped back
+    to b"", gsc_name was never set, and the beacon ended up filed under
+    the wrong (empty) name. That silently broke Inject GSC and Verify
+    execution (and left the Compile button re-enabled as if nothing had
+    been compiled) every time a script was compiled the way the GUI
+    actually drives it.
+    """
+    win = MainWindow(cfg)
+    try:
+        win.ip.setText("127.0.0.1")
+        win.on_connect()
+        pump(qapp, win, lambda: not win.busy)
+        assert win.status and win.status.game.running, "simulated game must be running for this test to mean anything"
+
+        tool = _fake_gsc_tool(tmp_path)
+        win.gsc_compiler_path.setText(str(tool))
+        win._on_compiler_path_changed()
+
+        src = tmp_path / "menu.gsc"
+        src.write_text("init()\n{\n\tlevel thread onPlayerConnect();\n}\n")
+        win.gsc_collection.add(src)
+        win._refresh_gsc_table()
+        win._select_gsc_row(src)  # real flow: on_gsc_table_selected -> on_gsc_load() -> auto-compile
+        pump(qapp, win, lambda: not win.busy)
+
+        assert win.gsc_data, "a successful compile must not leave gsc_data empty"
+        assert win.gsc_name == "menu.gsc", "gsc_name must reflect the compiled script, not stay unset"
+        assert win.gsc_beacon is not None
+        assert win.gsc_beacon_name == win.gsc_name, "the beacon must be filed under the actual compiled script's name"
+        assert "compiled" in win.gsc_table.item(0, 3).text().lower() or "T6" in win.gsc_table.item(0, 3).text(), \
+            "the file table's Format column should reflect the compiled result, not 'needs compiling'"
+
+        win._update_buttons()
+        assert win.btn_gsc_inject.isEnabled(), "Inject GSC must be enabled after a successful compile"
+        assert win.btn_gsc_verify_exec.isEnabled(), "Verify execution must be enabled: beacon matches the loaded script"
+        assert not win.btn_gsc_compile.isEnabled(), "Compile must not look re-clickable once already compiled"
+    finally:
+        win.close()
+
+
+def test_gsc_verify_execution_disabled_when_beacon_belongs_to_other_script(qapp, cfg, sim, tmp_path):
+    """A beacon armed for script A must not make 'Verify execution' look
+    available while a different script B is the one currently loaded."""
+    win = MainWindow(cfg)
+    try:
+        win.ip.setText("127.0.0.1")
+        win.on_connect()
+        pump(qapp, win, lambda: not win.busy)
+
+        tool = _fake_gsc_tool(tmp_path)
+        win.gsc_compiler_path.setText(str(tool))
+        win._on_compiler_path_changed()
+
+        a = tmp_path / "a.gsc"
+        a.write_text("init() {\n\tlevel thread foo();\n}\n")
+        win.gsc_collection.add(a)
+        win._refresh_gsc_table()
+        win._select_gsc_row(a)
+        pump(qapp, win, lambda: not win.busy)
+        assert win.gsc_beacon is not None and win.gsc_beacon_name == "a.gsc"
+
+        b = tmp_path / "b.gscbin"
+        b.write_bytes(build_t6(seed=9))
+        win.gsc_collection.add(b)
+        win._refresh_gsc_table()
+        win._select_gsc_row(b)
+
+        assert win.gsc_name == "b.gscbin"
+        win._update_buttons()
+        assert not win.btn_gsc_verify_exec.isEnabled(), "a beacon for a different script must not enable this"
+        assert "a.gsc" in win.btn_gsc_verify_exec.toolTip(), "the tooltip should explain which script it's armed for"
+
+        # clicking it anyway (e.g. a stale click queued before the state change) must not
+        # silently verify against the wrong beacon - it should explain why, not proceed
+        from PySide6.QtWidgets import QMessageBox
+        shown = {}
+        QMessageBox.information = staticmethod(lambda *a, **k: shown.setdefault("text", a[2]) or QMessageBox.Ok)
+        win.on_gsc_verify_beacon()
+        assert "a.gsc" in shown.get("text", "")
+    finally:
+        win.close()
+
+
+def test_gsc_remove_clears_stale_name_for_beacon_matching(qapp, cfg, tmp_path):
+    """Removing the file a beacon was armed for must not leave gsc_name
+    pointing at it, which would make an unrelated, now-empty selection
+    look like it still matches the old beacon."""
+    win = MainWindow(cfg)
+    try:
+        f = tmp_path / "menu.gscbin"
+        f.write_bytes(build_t6(seed=11))
+        win.gsc_collection.add(f)
+        win._refresh_gsc_table()
+        win._select_gsc_row(f)
+        win.gsc_beacon_name = win.gsc_name  # simulate an armed beacon for this file
+        win.gsc_table.selectRow(0)
+        win.on_gsc_remove()
+        assert win.gsc_name == ""
+        assert win.gsc_data == b""
+    finally:
+        win.close()
+
+
 def test_gsc_invalid_file_reported_not_crashed(qapp, cfg, tmp_path):
     win = MainWindow(cfg)
     try:

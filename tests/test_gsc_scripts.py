@@ -113,6 +113,37 @@ def test_script_collection_multi_select(tmp_path):
     assert len(coll) == 2
 
 
+def test_script_collection_update_registers_compiled_bytes_without_disk_reread(tmp_path):
+    """Regression test for the root cause of the GSC tab's 'Verify
+    execution'/'Inject GSC' buttons not enabling after a compile: the
+    source .gsc file on disk is never overwritten by compiling it, so
+    re-reading it (add()/inspect_file()) after a compile just sees the
+    same uncompiled source text again - it would never report
+    Kind.COMPILED no matter how successful the compile was. update() must
+    register the actual compiled bytes under that path instead, without
+    touching disk at all."""
+    coll = ScriptCollection()
+    src = tmp_path / "menu.gsc"
+    src.write_text("init() {\n\tlevel thread foo();\n}\n")
+
+    gf = coll.add(src)
+    assert gf.kind == Kind.SOURCE
+
+    compiled_bytes = build_t6(seed=42)
+    gf2 = coll.update(src, compiled_bytes)
+    assert gf2.kind == Kind.COMPILED
+    assert gf2.data == compiled_bytes
+    assert gf2.is_usable
+
+    # the collection itself must reflect the update, not just the return value
+    assert coll.get(src).kind == Kind.COMPILED
+    assert coll.get(src).data == compiled_bytes
+
+    # the source file on disk is genuinely untouched - proving add() alone
+    # could never have produced this result for this path
+    assert "init()" in src.read_text()
+
+
 # ---------------------------------------------------------------- analyze --
 def test_analyze_compiled_little_endian_ready(tmp_path):
     p = tmp_path / "_clientids.gsc"

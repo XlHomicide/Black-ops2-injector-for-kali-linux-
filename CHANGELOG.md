@@ -3,6 +3,62 @@
 Dated, newest first. This project is otherwise unversioned (no release tags yet); entries are
 grouped by the work session that produced them.
 
+## Fix: "Verify execution" (and Inject GSC) would not enable after compiling a source script
+
+**Root cause**, traced through the full beacon lifecycle (compile -> `done()` callback ->
+`_show_gsc()` -> button enable logic): compiling a source `.gsc` the normal way (select it in the
+file table, which calls `on_gsc_load()` -> `gsc_collection.add()`, filing it under `Kind.SOURCE`)
+never overwrites that source file on disk - the compiled bytes exist only in memory. But the
+compile's `done()` callback looked the file back up from the collection with `.get(p)`, which
+returned that same stale `Kind.SOURCE` entry. `_show_gsc()`'s validity check required
+`gf.kind != Kind.SOURCE`, so even a fully successful compile was treated as invalid: `gsc_data`
+was wiped back to empty, `gsc_name` was never set, and the beacon ended up filed under the wrong
+(empty) name. That silently broke both **Inject GSC** (needs non-empty `gsc_data`) and **Verify
+execution** (needs the beacon's name to match `gsc_name`) every time a script was compiled through
+the GUI - while an existing test that called `on_gsc_compile()` directly, bypassing
+`gsc_collection` entirely, had accidentally avoided the bug and didn't catch it.
+
+**Fix** (`bo2inject/gsc_scripts.py`): added `ScriptCollection.update(path, data)`, which classifies
+already-in-memory bytes (the compile result) without re-reading the file from disk, alongside a
+shared `_classify()` helper. (`bo2inject/gui/app.py`): the compile callback now calls
+`gsc_collection.update(p, r.data)` instead of `.get(p)`, and refreshes the file table so its
+Format column shows the compiled result immediately.
+
+**Also fixed**, reviewing the other GSC-tab buttons for the same class of bug:
+- `btn_gsc_verify_exec`'s enable check only tested `gsc_beacon is not None`, not whether that
+  beacon actually belongs to the *currently selected* script - a beacon armed for script A could
+  make the button look available while script B was loaded. Now requires
+  `gsc_beacon_name == gsc_name`, and the button's tooltip explains exactly which condition isn't
+  met (not connected, ps4debug down, game not running, no beacon armed yet, or armed for a
+  different file by name) instead of just appearing greyed out for no visible reason.
+  `on_gsc_verify_beacon()` re-checks the same condition itself rather than trusting the button's
+  enabled state alone, and reports "No result was returned" instead of a blank message if a
+  verification call somehow returns nothing.
+- `on_gsc_verify_beacon()`'s "no beacon" message still referenced a checkbox removed in an earlier
+  session ("Add execution beacon" - the beacon has been automatic since then); corrected.
+- `on_gsc_remove()` cleared `gsc_data` but left `gsc_name` pointing at the removed file, which
+  could make an unrelated beacon look like it still matched after removal; now cleared too, as
+  does loading an invalid file (same stale-name gap).
+
+**Verified, not assumed:** confirmed with a standalone reproduction script that the bug is real
+under the actual UI flow (select -> auto-compile) and that each symptom (`gsc_data` empty,
+`gsc_name` unset, `gsc_beacon_name` wrong) matches the design trace above, then wrote 4 new
+regression tests reflecting that same real flow - `tests/test_gui.py`
+(`test_gsc_compile_via_real_selection_flow_enables_inject_and_verify`,
+`test_gsc_verify_execution_disabled_when_beacon_belongs_to_other_script`,
+`test_gsc_remove_clears_stale_name_for_beacon_matching`) and `tests/test_gsc_scripts.py`
+(`test_script_collection_update_registers_compiled_bytes_without_disk_reread`). Confirmed each new
+test fails against the pre-fix code (via `git stash`) and passes with the fix. Also ran the actual
+app headlessly against the project's simulated console end-to-end (connect, compile from source,
+inject button and verify button both enabled, file table shows the compiled format) and captured a
+screenshot. 100 tests pass (96 existing + 4 new). Backups of every modified file were kept as
+`<file>.bak` (untracked, not part of the commit - git history is the durable record).
+
+**Still requires testing on real hardware**: whether the beacon is actually found in the game's
+memory after injecting and loading a match on a real PS4 - that part of the lifecycle was already
+flagged as unverified on real hardware before this fix, and remains so; this fix only addresses the
+button-enabling/state bug that stopped you from reaching that step at all.
+
 ## Fix: install.sh's gsc-tool reminder didn't match README
 
 `install.sh` does not build gsc-tool (deliberately - see README, "do not download or execute an

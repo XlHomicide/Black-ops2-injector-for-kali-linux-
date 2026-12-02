@@ -87,13 +87,12 @@ class GscFile:
         return self.sha256[:16] + "…"
 
 
-def inspect_file(path: Path) -> GscFile:
-    """Read a file and determine filename, size, SHA-256 and format. Never
-    raises for a bad/unreadable file; the problem is carried in .error."""
-    try:
-        data = path.read_bytes()
-    except OSError as e:
-        return GscFile(path=path, size=0, sha256="", kind=Kind.INVALID, data=b"", error=str(e))
+def _classify(path: Path, data: bytes) -> GscFile:
+    """Build a GscFile from bytes already in memory, without touching disk.
+    Shared by inspect_file() (reads `path`) and ScriptCollection.update()
+    (registers freshly-compiled bytes under `path` without re-reading the
+    SOURCE file still sitting there, which would just see the uncompiled
+    text again - see that method's docstring for why this matters)."""
     digest = hashlib.sha256(data).hexdigest()
     if gsc.is_compiled(data):
         info = gsc.parse(data)
@@ -107,6 +106,16 @@ def inspect_file(path: Path) -> GscFile:
                   error="no T6 GSC magic and does not look like GSC source text")
 
 
+def inspect_file(path: Path) -> GscFile:
+    """Read a file and determine filename, size, SHA-256 and format. Never
+    raises for a bad/unreadable file; the problem is carried in .error."""
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return GscFile(path=path, size=0, sha256="", kind=Kind.INVALID, data=b"", error=str(e))
+    return _classify(path, data)
+
+
 class ScriptCollection:
     """Holds the set of files the user has added in the GUI/CLI, keyed by
     path so re-adding or re-scanning a file updates it in place."""
@@ -116,6 +125,20 @@ class ScriptCollection:
 
     def add(self, path: Path) -> GscFile:
         gf = inspect_file(path)
+        self._files[path.resolve()] = gf
+        return gf
+
+    def update(self, path: Path, data: bytes) -> GscFile:
+        """Register already-in-memory bytes (e.g. the result of compiling
+        `path`'s source) as the current entry for `path`, WITHOUT reading
+        `path` from disk. `path` itself is still the uncompiled .gsc
+        source file (compiling never overwrites it in place), so calling
+        add()/inspect_file() again here would just re-read that same
+        source text and classify it as Kind.SOURCE again - never as the
+        freshly compiled output - which is what used to make every
+        post-compile compatibility check and format check run against the
+        stale, pre-compile entry instead of what was actually produced."""
+        gf = _classify(path, data)
         self._files[path.resolve()] = gf
         return gf
 
