@@ -195,13 +195,16 @@ class GscReport:
 
 def analyze(gf: GscFile, method: str, title_id: str = "", game_version: str = "",
             game_endian: str | None = None, goldhen_ok: bool | None = None,
-            ps4debug_ok: bool | None = None, deadops_ok: bool | None = None) -> GscReport:
+            ps4debug_ok: bool | None = None, deadops_ok: bool | None = None,
+            target_script: str = "") -> GscReport:
     """Build a compatibility report for one file + chosen transfer method.
 
     `method` is "ps4debug_patch" or "deadops_sprx" (see gsc_loaders.py).
     `game_endian` is the byte order read from the game's own live script
     (gsc_inject.locate), if known; without it endianness can't be checked
     against the actual console, only within the file itself.
+    `target_script` is the live "Replace asset" field (direct-patch method
+    only) - see the "Target asset" check below.
     """
     r = GscReport(file=gf, method=method)
 
@@ -238,6 +241,25 @@ def analyze(gf: GscFile, method: str, title_id: str = "", game_version: str = ""
         r.add("Entry point", Status.UNKNOWN,
               f"'{gf.name}' is not one of the conventional entry names ({', '.join(KNOWN_TARGETS)}); "
               "if this replaces a different asset, set the target in the GSC tab")
+
+    # 3b. target asset vs the selected file (direct-patch method only).
+    # "Replace asset" is deliberately independent of the compiled file's
+    # own name - you can legitimately replace a different asset than the
+    # one you compiled, as long as your script supplies THAT asset's
+    # entry points (see the Replace-asset field's own tooltip). This only
+    # catches the common mistake of a stale/mistyped target that doesn't
+    # correspond to anything you selected, so it can be caught here
+    # instead of only via "not found in game memory" after a live scan.
+    if method == "ps4debug_patch" and target_script:
+        target_name = target_script.rsplit("/", 1)[-1]
+        if target_name.lower() == gf.name.lower():
+            r.add("Target asset", Status.PASS, f"replaces '{target_script}' (matches the selected file's name)")
+        else:
+            r.add("Target asset", Status.WARN,
+                  f"'Replace asset' is '{target_script}', not '{gf.name}' itself. The direct-patch method "
+                  f"only works if the game currently holds an asset literally named '{target_script}' in "
+                  f"memory, and '{gf.name}' must supply whatever entry points THAT asset is expected to "
+                  "provide. If this isn't intentional, fix the Replace asset field in the GSC tab.")
 
     # 4. console state (advisory: a GSC file has no embedded Title ID/version to check against)
     if title_id:

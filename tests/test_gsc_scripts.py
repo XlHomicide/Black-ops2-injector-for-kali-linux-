@@ -155,6 +155,44 @@ def test_analyze_compiled_little_endian_ready(tmp_path):
     assert any(c.name == "Entry point" and c.status is Status.PASS for c in r.checks)
 
 
+def test_analyze_target_asset_matches_selected_file(tmp_path):
+    p = tmp_path / "_clientids.gsc"
+    p.write_bytes(build_t6(seed=30))
+    gf = inspect_file(p)
+    r = analyze(gf, "ps4debug_patch", goldhen_ok=True, ps4debug_ok=True,
+               target_script="maps/mp/gametypes/_clientids.gsc")
+    assert not r.blocked
+    assert any(c.name == "Target asset" and c.status is Status.PASS for c in r.checks)
+
+
+def test_analyze_target_asset_mismatch_warns_not_blocks(tmp_path):
+    """Regression test for the reported '<target> not found in game
+    memory' failure where the game WAS confirmed running: the configured
+    Replace-asset value ('maps/mp/gamemaps/ps_clientids.gsc') didn't
+    correspond to the selected/compiled file at all. This must be
+    reported as an advisory WARN (not a hard FAIL/block - the field is
+    legitimately independent of the file name) so the user can catch a
+    stale/mistyped target before injecting, instead of only learning
+    about it from a live memory-scan failure."""
+    p = tmp_path / "_clientids.gsc"
+    p.write_bytes(build_t6(seed=31))
+    gf = inspect_file(p)
+    r = analyze(gf, "ps4debug_patch", goldhen_ok=True, ps4debug_ok=True,
+               target_script="maps/mp/gamemaps/ps_clientids.gsc")
+    assert not r.blocked, "a mismatched target must not hard-block Inject GSC"
+    check = next(c for c in r.checks if c.name == "Target asset")
+    assert check.status is Status.WARN
+    assert "ps_clientids.gsc" in check.detail and "_clientids.gsc" in check.detail
+
+
+def test_analyze_no_target_asset_check_without_a_configured_target(tmp_path):
+    p = tmp_path / "_clientids.gsc"
+    p.write_bytes(build_t6(seed=32))
+    gf = inspect_file(p)
+    r = analyze(gf, "ps4debug_patch", goldhen_ok=True, ps4debug_ok=True)
+    assert not any(c.name == "Target asset" for c in r.checks)
+
+
 def test_analyze_big_endian_blocked(tmp_path):
     p = tmp_path / "menu.gscbin"
     p.write_bytes(build_t6(endian="big", seed=4))

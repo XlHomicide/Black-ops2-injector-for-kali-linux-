@@ -1046,7 +1046,8 @@ class MainWindow(QMainWindow):
             report = analyze_gsc(gf, method, title_id=st.game.title_id if st else "",
                                  game_version=st.game.version if st else "", game_endian=game_endian,
                                  goldhen_ok=(st.goldhen if st else None), ps4debug_ok=(st.ps4debug if st else None),
-                                 deadops_ok=self._deadops_ok)
+                                 deadops_ok=self._deadops_ok,
+                                 target_script=self.gsc_target.text().strip() or self.cfg.gsc.target_script)
             self.gsc_report = report
             ok = not report.blocked and gf.kind != GscKind.SOURCE
         else:
@@ -1087,7 +1088,8 @@ class MainWindow(QMainWindow):
             self.gsc_view.setPlainText(gf.source_preview)
             self.gsc_report = analyze_gsc(gf, self._current_method(),
                                           title_id=self.status.game.title_id if self.status else "",
-                                          goldhen_ok=(self.status.goldhen if self.status else None))
+                                          goldhen_ok=(self.status.goldhen if self.status else None),
+                                          target_script=self.gsc_target.text().strip() or self.cfg.gsc.target_script)
             if self._compiler_path:
                 self.on_gsc_compile()
         self._refresh_gsc_table()
