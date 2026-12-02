@@ -16,7 +16,8 @@ from PySide6.QtGui import QAction, QColor, QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -120,7 +121,10 @@ class MainWindow(QMainWindow):
         self._compiler_path: str | None = None  # cached check_compiler() result; see _refresh_compiler_status
 
         self.setWindowTitle(f"BO2 PS4 Injector {__version__}")
-        self.setMinimumSize(880, 620)  # keeps the layout usable on smaller/laptop screens
+        # Keeps the layout usable on smaller/laptop screens. Below this,
+        # scroll areas (not clipping/overlap) take over - see _build()/
+        # _build_gsc_tab().
+        self.setMinimumSize(960, 680)
         self.resize(1180, 820)
         self._build()
         self._hook_logging()
@@ -173,12 +177,22 @@ class MainWindow(QMainWindow):
         outer.addLayout(cards)
 
         split = QSplitter(Qt.Horizontal)
+        # Never let a pane get squeezed to 0/below its content's natural
+        # size: that is what let labels/buttons render on top of each other
+        # at smaller window sizes instead of being scrollable.
+        split.setChildrenCollapsible(False)
         outer.addWidget(split, 1)
 
-        # left: game info + ps4debug + console controls
+        # left: game info + ps4debug + console controls, in a scroll area so
+        # a short window scrolls this pane instead of clipping/overlapping it
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setMinimumWidth(320)
         left = QWidget()
+        left_scroll.setWidget(left)
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setContentsMargins(0, 0, 4, 0)
         g_info = QGroupBox("Game")
         form = QFormLayout(g_info)
         self.lbl_tid = QLabel("—")
@@ -225,14 +239,22 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.btn_reboot)
         ll.addWidget(g_ctl)
         ll.addStretch(1)
-        split.addWidget(left)
+        split.addWidget(left_scroll)
 
         # right: payload
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         g_pl = QGroupBox("Mod menu payload")
-        pl = QVBoxLayout(g_pl)
+        g_pl_outer = QVBoxLayout(g_pl)
+        g_pl_outer.setContentsMargins(0, 4, 0, 0)
+        pl_scroll = QScrollArea()
+        pl_scroll.setWidgetResizable(True)
+        pl_scroll.setFrameShape(QFrame.NoFrame)
+        pl_inner = QWidget()
+        pl = QVBoxLayout(pl_inner)
+        pl_scroll.setWidget(pl_inner)
+        g_pl_outer.addWidget(pl_scroll)
         row = QHBoxLayout()
         self.pl_path = QLineEdit()
         self.pl_path.setPlaceholderText("Select a PS4 .prx plugin or .elf")
@@ -260,7 +282,7 @@ class MainWindow(QMainWindow):
         self.report_view = QPlainTextEdit()
         self.report_view.setReadOnly(True)
         self.report_view.setObjectName("mono")
-        self.report_view.setMinimumHeight(170)
+        self.report_view.setMinimumHeight(90)
         pl.addWidget(self.report_view, 1)
         self.chk_override = QCheckBox("I have verified this payload targets my Title ID and game version "
                                       "(allows UNKNOWN checks; never overrides FAIL)")
@@ -330,10 +352,17 @@ class MainWindow(QMainWindow):
     def _build_gsc_tab(self) -> QWidget:
         w = QGroupBox("GSC script (Black Ops II / T6)")
         outer_lay = QVBoxLayout(w)
+        outer_lay.setContentsMargins(0, 4, 0, 0)
         gsc_split = QSplitter(Qt.Vertical)
+        # Same reasoning as the main horizontal splitter: a collapsed pane
+        # here is what caused the file table, status text, instructions and
+        # buttons to overlap/clip instead of the window just getting a
+        # scrollbar.
+        gsc_split.setChildrenCollapsible(False)
         outer_lay.addWidget(gsc_split, 1)
 
         top = QWidget()
+        top.setMinimumHeight(130)
         lay = QVBoxLayout(top)
         lay.setContentsMargins(0, 0, 0, 0)
 
@@ -355,13 +384,28 @@ class MainWindow(QMainWindow):
         self.gsc_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.gsc_table.setSelectionMode(QTableWidget.SingleSelection)
         self.gsc_table.setMinimumHeight(90)
+        self.gsc_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.gsc_table.itemSelectionChanged.connect(self.on_gsc_table_selected)
         lay.addWidget(self.gsc_table, 1)
         gsc_split.addWidget(top)
 
+        # Everything below the file table goes in a scroll area: this pane
+        # holds a form, a verdict line, a text view AND three instructional
+        # paragraphs AND a row of buttons - comfortably more content than
+        # fits in a short/laptop-height window. Rather than letting any of
+        # that get clipped or overlap (word-wrapped QLabels in particular
+        # can under-report their real height to the layout, which is what
+        # produced the overlapping text in the reported screenshot), a
+        # vertical scrollbar appears once the window is shorter than the
+        # content needs, and nothing is ever hidden or drawn on top of
+        # anything else.
+        bottom_scroll = QScrollArea()
+        bottom_scroll.setWidgetResizable(True)
+        bottom_scroll.setFrameShape(QFrame.NoFrame)
         bottom = QWidget()
+        bottom_scroll.setWidget(bottom)
         lay = QVBoxLayout(bottom)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 2, 4, 2)
 
         # hidden path field: tracks the currently-selected file; still used
         # by on_gsc_load/compile/inject exactly as before multi-select existed
@@ -369,6 +413,7 @@ class MainWindow(QMainWindow):
         self.gsc_path.setVisible(False)
 
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         self.gsc_target = QLineEdit(self.cfg.gsc.target_script)
         self.gsc_target.setToolTip("Script asset whose buffer is replaced (direct-patch method only). Your "
                                    "script must provide its entry points (for _clientids: init()).")
@@ -420,7 +465,15 @@ class MainWindow(QMainWindow):
         beacon_note.setWordWrap(True)
         beacon_note.setObjectName("muted")
         lay.addWidget(beacon_note)
-        row = QHBoxLayout()
+        # A single row of 6 buttons needs more width than a laptop-size
+        # window reliably has, which is what clipped/overlapped the button
+        # labels in the reported screenshot. A 2-row grid needs roughly half
+        # the width and still reads left-to-right in the same priority
+        # order, and each button can grow to share the available width
+        # evenly instead of being squeezed to its minimum size.
+        btn_grid = QGridLayout()
+        btn_grid.setHorizontalSpacing(6)
+        btn_grid.setVerticalSpacing(6)
         self.btn_gsc_compile = QPushButton("Compile")
         self.btn_gsc_compile.clicked.connect(self.on_gsc_compile)
         self.btn_gsc_inject = QPushButton("Inject GSC")
@@ -435,11 +488,17 @@ class MainWindow(QMainWindow):
         self.btn_gsc_verify_exec.clicked.connect(self.on_gsc_verify_beacon)
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.clicked.connect(self.cancel_event.set)
-        for x in (self.btn_gsc_compile, self.btn_gsc_inject, self.btn_gsc_restore, self.btn_gsc_dump,
-                 self.btn_gsc_verify_exec, self.btn_cancel):
-            row.addWidget(x)
-        lay.addLayout(row)
-        gsc_split.addWidget(bottom)
+        buttons = (self.btn_gsc_compile, self.btn_gsc_inject, self.btn_gsc_restore,
+                  self.btn_gsc_dump, self.btn_gsc_verify_exec, self.btn_cancel)
+        cols = 3
+        for i, btn in enumerate(buttons):
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn_grid.addWidget(btn, i // cols, i % cols)
+        for c in range(cols):
+            btn_grid.setColumnStretch(c, 1)
+        lay.addLayout(btn_grid)
+        lay.addStretch(0)
+        gsc_split.addWidget(bottom_scroll)
         gsc_split.setSizes([160, 480])  # user-resizable; this is only the initial split
         return w
 
